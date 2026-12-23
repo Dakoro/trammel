@@ -1,0 +1,131 @@
+package gates
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/dakoro/trammel/internal/contract"
+	"github.com/dakoro/trammel/internal/gitwt"
+	"github.com/dakoro/trammel/internal/runner"
+)
+
+// Status represents the deterministic outcome of a gate or command.
+type Status string
+
+const (
+	StatusPass    Status = "PASS"
+	StatusFail    Status = "FAIL"
+	StatusSkipped Status = "SKIPPED"
+)
+
+// Finding describes a specific rule violation reported by a gate.
+type Finding struct {
+	RuleID  string `json:"rule_id"`
+	Path    string `json:"path,omitempty"`
+	Line    int    `json:"line,omitempty"`
+	Message string `json:"message"`
+}
+
+// CommandOutcome records the bounded execution result of one command rule.
+type CommandOutcome struct {
+	ID              string   `json:"id"`
+	Cmd             []string `json:"cmd,omitempty"`
+	Status          Status   `json:"status"`
+	ExitCode        int      `json:"exit_code"`
+	TimedOut        bool     `json:"timed_out,omitempty"`
+	DurationMS      int64    `json:"duration_ms"`
+	Stdout          string   `json:"stdout,omitempty"`
+	Stderr          string   `json:"stderr,omitempty"`
+	StdoutTruncated bool     `json:"stdout_truncated,omitempty"`
+	StderrTruncated bool     `json:"stderr_truncated,omitempty"`
+}
+
+// Result is the structured output of one Gate execution.
+type Result struct {
+	Name       string           `json:"name"`
+	Status     Status           `json:"status"`
+	DurationMS int64            `json:"duration_ms"`
+	Summary    string           `json:"summary,omitempty"`
+	Redacted   bool             `json:"redacted,omitempty"`
+	Findings   []Finding        `json:"findings,omitempty"`
+	Commands   []CommandOutcome `json:"commands,omitempty"`
+}
+
+// HostPathState captures existence and mtime of a host path before test execution.
+type HostPathState struct {
+	Path         string
+	ResolvedPath string
+	Exists       bool
+	ModTime      time.Time
+	IsDir        bool
+}
+
+// HermeticitySnapshot records the pre-test worktree and host state used by HermeticityGate.
+type HermeticitySnapshot struct {
+	PreUntracked map[string]struct{}
+	HostPaths    []HostPathState
+}
+
+// EvalContext bundles all inputs required to evaluate a Gate.
+type EvalContext struct {
+	Contract    *contract.Contract
+	WorktreeDir string
+	Diff        *gitwt.Diff
+	Runner      runner.Runner
+	Hermeticity *HermeticitySnapshot
+	KeepGoing   bool
+}
+
+// Gate is the narrow interface implemented by all trammel evaluation gates.
+type Gate interface {
+	Name() string
+	Run(ctx context.Context, ec EvalContext) (Result, error)
+}
+
+func runCommandRule(ctx context.Context, ec EvalContext, rule contract.CommandRule) (CommandOutcome, *Finding, error) {
+	if ec.Runner == nil {
+		return CommandOutcome{}, nil, fmt.Errorf("runner is nil")
+	}
+	res, err := ec.Runner.Run(ctx, runner.CommandSpec{
+		Cmd:            rule.Cmd,
+		WorkDir:        ec.WorktreeDir,
+		Timeout:        rule.Timeout.Effective(),
+		EnvPassthrough: ec.Contract.Env.Passthrough,
+		EnvSet:         ec.Contract.Env.Set,
+	})
+	if err != nil {
+		return CommandOutcome{}, nil, fmt.Errorf("command %q execution error: %w", rule.ID, err)
+	}
+
+	outcome := CommandOutcome{
+		ID:              rule.ID,
+		Cmd:             append([]string(nil), rule.Cmd...),
+		Status:          StatusPass,
+		ExitCode:        res.ExitCode,
+		TimedOut:        res.TimedOut,
+		DurationMS:      res.Duration.Milliseconds(),
+		Stdout:          res.Stdout,
+		Stderr:          res.Stderr,
+		StdoutTruncated: res.StdoutTruncated,
+		StderrTruncated: res.StderrTruncated,
+	}
+
+	if res.TimedOut {
+		outcome.Status = StatusFail
+		f := &Finding{
+			RuleID:  rule.ID,
+			Message: fmt.Sprintf("command %q timed out after %s", rule.ID, rule.Timeout.Effective()),
+		}
+		return outcome, f, nil
+	}
+	if res.ExitCode != 0 {
+		outcome.Status = StatusFail
+		f := &Finding{
+			RuleID:  rule.ID,
+			Message: fmt.Sprintf("command %q exited with status %d", rule.ID, res.ExitCode),
+		}
+		return outcome, f, nil
+	}
+	return outcome, nil, nil
+}

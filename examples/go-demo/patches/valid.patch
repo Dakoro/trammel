@@ -1,0 +1,31 @@
+diff --git a/calc/calc.go b/calc/calc.go
+--- a/calc/calc.go
++++ b/calc/calc.go
+@@ -20,3 +20,11 @@ func Clamp(v, lo, hi int) int {
+ 	}
+ 	return v
+ }
++
++// Abs returns the absolute value of n.
++func Abs(n int) int {
++	if n < 0 {
++		return -n
++	}
++	return n
++}
+diff --git a/calc/calc_test.go b/calc/calc_test.go
+--- a/calc/calc_test.go
++++ b/calc/calc_test.go
+@@ -17,3 +17,12 @@ func TestClampPositiveRange(t *testing.T) {
+ 		t.Fatalf("Clamp(20, 0, 10) = %d, want 10", got)
+ 	}
+ }
++
++func TestAbs(t *testing.T) {
++	if got := Abs(-7); got != 7 {
++		t.Fatalf("Abs(-7) = %d, want 7", got)
++	}
++	if got := Abs(4); got != 4 {
++		t.Fatalf("Abs(4) = %d, want 4", got)
++	}
++}

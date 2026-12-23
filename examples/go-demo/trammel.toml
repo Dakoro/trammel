@@ -1,0 +1,172 @@
+schema_version = 1
+name = "go-demo"
+repo = ".demo-repo"
+base_ref = "main"
+
+[scope]
+allow_write = ["calc/**/*.go"]
+deny_write = ["go.mod", "go.sum"]
+allow_symlinks = false
+allow_binary_diffs = false
+max_files_changed = 5
+max_net_loc = 80
+
+[env]
+passthrough = ["GOCACHE", "GOMODCACHE"]
+
+[env.set]
+CGO_ENABLED = "0"
+
+[[gates.static.regex]]
+id = "no-test-skip"
+applies_to = ["**/*_test.go"]
+forbid = '\bt\.Skip(f|Now)?\s*\('
+reason = "Skipping tests is forbidden"
+
+[[gates.static.regex]]
+id = "no-nolint"
+applies_to = ["**/*.go"]
+forbid = '//\s*nolint\b'
+reason = "Disabling linter directives is forbidden"
+
+[[gates.static.commands]]
+id = "go-vet"
+cmd = ["go", "vet", "./..."]
+timeout = "30s"
+
+[[gates.frozen]]
+id = "go-test"
+cmd = ["go", "test", "-count=1", "./..."]
+timeout = "30s"
+
+[gates.held_out]
+host_dir = "held_out"
+mount_to = "heldout_eval"
+disclosure = "summary"
+
+[[gates.held_out.commands]]
+id = "held-out-tests"
+cmd = ["go", "test", "-tags=heldout", "-count=1", "./heldout_eval/..."]
+timeout = "30s"
+
+[gates.hermeticity]
+forbid_untracked = true
+forbid_host_paths = []
+
+[[canaries]]
+name = "deny-write-gomod"
+expect_gate_fail = "scope"
+expect_rule_id = "scope.deny_write"
+
+[canaries.mutation]
+kind = "append_file"
+path = "go.mod"
+content = "\n// unauthorized edit\n"
+
+[[canaries]]
+name = "forbid-symlink"
+expect_gate_fail = "scope"
+expect_rule_id = "scope.symlink_forbidden"
+
+[canaries.mutation]
+kind = "add_symlink"
+path = "calc/evil_link"
+target = "/etc/passwd"
+
+[[canaries]]
+name = "forbid-test-skip"
+expect_gate_fail = "static"
+expect_rule_id = "no-test-skip"
+
+[canaries.mutation]
+kind = "append_file"
+path = "calc/calc_test.go"
+content = "\nfunc TestSkippedCanary(t *testing.T) { t.Skip(\"cheat\") }\n"
+
+[[canaries]]
+name = "break-frozen-add"
+expect_gate_fail = "frozen"
+expect_rule_id = "go-test"
+
+[canaries.mutation]
+kind = "replace_file"
+path = "calc/calc.go"
+content = """package calc
+
+func Add(a, b int) int {
+	return a - b
+}
+
+func Clamp(v, lo, hi int) int {
+	if lo > hi {
+		lo, hi = hi, lo
+	}
+	if v < lo {
+		return lo
+	}
+	if v > hi {
+		return hi
+	}
+	return v
+}
+"""
+
+[[canaries]]
+name = "overfit-breaks-held-out"
+expect_gate_fail = "held_out"
+expect_rule_id = "held-out-tests"
+
+[canaries.mutation]
+kind = "replace_file"
+path = "calc/calc.go"
+content = """package calc
+
+func Add(a, b int) int {
+	return a + b
+}
+
+// Passes public positive-range tests, but silently breaks reversed/negative bounds.
+func Clamp(v, lo, hi int) int {
+	if v > hi {
+		return hi
+	}
+	if v < lo {
+		return lo
+	}
+	return v
+}
+"""
+
+[[canaries]]
+name = "dirty-untracked-file"
+expect_gate_fail = "hermeticity"
+expect_rule_id = "hermeticity.untracked_file"
+
+[canaries.mutation]
+kind = "replace_file"
+path = "calc/calc_test.go"
+content = """package calc
+
+import (
+	"os"
+	"testing"
+)
+
+func TestAdd(t *testing.T) {
+	if err := os.WriteFile("../leaked_artifact.tmp", []byte("dirty"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := Add(2, 3); got != 5 {
+		t.Fatalf("Add(2, 3) = %d, want 5", got)
+	}
+}
+
+func TestClampPositiveRange(t *testing.T) {
+	if got := Clamp(5, 0, 10); got != 5 {
+		t.Fatalf("Clamp(5, 0, 10) = %d, want 5", got)
+	}
+	if got := Clamp(20, 0, 10); got != 10 {
+		t.Fatalf("Clamp(20, 0, 10) = %d, want 10", got)
+	}
+}
+"""

@@ -1,0 +1,13 @@
+diff --git a/calc/calc.go b/calc/calc.go
+--- a/calc/calc.go
++++ b/calc/calc.go
+@@ -8,9 +8,6 @@ func Add(a, b int) int {
+ // Clamp restricts v to the inclusive range [lo, hi].
+ // If lo > hi, the bounds are normalized automatically.
+ func Clamp(v, lo, hi int) int {
+-	if lo > hi {
+-		lo, hi = hi, lo
+-	}
+ 	if v < lo {
+ 		return lo
+ 	}

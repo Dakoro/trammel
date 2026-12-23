@@ -1,0 +1,209 @@
+package cli
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/dakoro/trammel/internal/contract"
+)
+
+type jsonErrorPayload struct {
+	SchemaVersion int    `json:"schema_version"`
+	Status        string `json:"status"`
+	Error         string `json:"error"`
+	Timestamp     string `json:"timestamp"`
+}
+
+// wantsJSON inspects raw CLI arguments to detect `--format json` or `--format=json`
+// even if flag parsing later fails or an error occurs before contract.Load.
+func wantsJSON(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			break
+		}
+		if a == "--format=json" || a == "-format=json" {
+			return true
+		}
+		if (a == "--format" || a == "-format") && i+1 < len(args) && args[i+1] == "json" {
+			return true
+		}
+	}
+	return false
+}
+
+// emitError outputs a structured JSON ERROR payload to stdout when jsonMode is true,
+// or a plain error line to stderr otherwise, always returning ExitError (2).
+func emitError(jsonMode bool, stdout, stderr io.Writer, msg string) int {
+	cleanMsg := strings.TrimSpace(msg)
+	if jsonMode {
+		payload := jsonErrorPayload{
+			SchemaVersion: contract.SchemaVersion1,
+			Status:        "ERROR",
+			Error:         cleanMsg,
+			Timestamp:     time.Now().UTC().Format(time.RFC3339),
+		}
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(payload)
+		return ExitError
+	}
+	fmt.Fprintf(stderr, "error: %s\n", cleanMsg)
+	return ExitError
+}
+
+const (
+	ExitPass  = 0
+	ExitFail  = 1
+	ExitError = 2
+
+	Version = "0.1.0"
+)
+
+// Run executes the trammel CLI with explicit streams and returns the process exit code.
+func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if len(args) == 0 {
+		printUsage(stderr)
+		return ExitError
+	}
+
+	switch args[0] {
+	case "init":
+		return runInit(args[1:], stdout, stderr)
+	case "inspect":
+		return runInspect(args[1:], stdout, stderr)
+	case "verify":
+		return runVerify(ctx, args[1:], stdin, stdout, stderr)
+	case "canary":
+		return runCanary(ctx, args[1:], stdout, stderr)
+	case "version", "--version", "-v":
+		fmt.Fprintf(stdout, "trammel v%s\n", Version)
+		return ExitPass
+	case "help", "-h", "--help":
+		printUsage(stdout)
+		return ExitPass
+	default:
+		fmt.Fprintf(stderr, "error: unknown subcommand %q\n\n", args[0])
+		printUsage(stderr)
+		return ExitError
+	}
+}
+
+func printUsage(w io.Writer) {
+	fmt.Fprint(w, `trammel — deterministic out-of-sandbox judge for coding agents
+
+Usage:
+  trammel init [--out trammel.toml]
+  trammel inspect --contract <path> [--repo <dir>] [--base <ref>] [--format human|json]
+  trammel verify --contract <path> (--diff <file|-> | --branch <ref> | --worktree <dir>) [options]
+  trammel canary --contract <path> [--repo <dir>] [--base <ref>] [--format human|json]
+
+Exit codes:
+  0  PASS (or all canaries caught)
+  1  FAIL (gate rejected or canary missed)
+  2  ERROR (invalid contract, ref/diff error, infrastructure error)
+`)
+}
+
+func runInit(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	outPath := fs.String("out", "trammel.toml", "output path for generated contract")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return ExitPass
+		}
+		return ExitError
+	}
+	if fs.NArg() > 0 {
+		fmt.Fprintf(stderr, "error: unexpected positional arguments: %v\n", fs.Args())
+		return ExitError
+	}
+
+	absOut, err := filepath.Abs(*outPath)
+	if err != nil {
+		fmt.Fprintf(stderr, "error: resolve output path: %v\n", err)
+		return ExitError
+	}
+	if _, err := os.Stat(absOut); err == nil {
+		fmt.Fprintf(stderr, "error: %s already exists (refusing to overwrite)\n", *outPath)
+		return ExitError
+	}
+	if err := os.MkdirAll(filepath.Dir(absOut), 0o755); err != nil {
+		fmt.Fprintf(stderr, "error: create parent directory: %v\n", err)
+		return ExitError
+	}
+	if err := os.WriteFile(absOut, []byte(contract.DefaultTemplate), 0o644); err != nil {
+		fmt.Fprintf(stderr, "error: write %s: %v\n", *outPath, err)
+		return ExitError
+	}
+	fmt.Fprintf(stdout, "Wrote contract template to %s\n", *outPath)
+	return ExitPass
+}
+
+func runInspect(args []string, stdout, stderr io.Writer) int {
+	jsonMode := wantsJSON(args)
+	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
+	var flagErrBuf bytes.Buffer
+	if jsonMode {
+		fs.SetOutput(&flagErrBuf)
+	} else {
+		fs.SetOutput(stderr)
+	}
+
+	contractPath := fs.String("contract", "", "path to trammel.toml")
+	repoOverride := fs.String("repo", "", "override repo path from contract")
+	baseOverride := fs.String("base", "", "override base_ref from contract")
+	format := fs.String("format", "human", "output format: human|json")
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			if jsonMode {
+				fmt.Fprint(stderr, flagErrBuf.String())
+			}
+			return ExitPass
+		}
+		return emitError(jsonMode, stdout, stderr, err.Error())
+	}
+	if *format == "json" {
+		jsonMode = true
+	}
+	if fs.NArg() > 0 {
+		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("unexpected positional arguments: %v", fs.Args()))
+	}
+	if *contractPath == "" {
+		return emitError(jsonMode, stdout, stderr, "--contract is required")
+	}
+	if *format != "human" && *format != "json" {
+		return emitError(false, stdout, stderr, fmt.Sprintf("--format must be human or json (got %q)", *format))
+	}
+
+	c, err := contract.Load(*contractPath, contract.LoadOptions{
+		RepoOverride:    *repoOverride,
+		BaseRefOverride: *baseOverride,
+	})
+	if err != nil {
+		return emitError(jsonMode, stdout, stderr, err.Error())
+	}
+
+	view := c.Inspect()
+	switch *format {
+	case "json":
+		enc := json.NewEncoder(stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(view); err != nil {
+			return emitError(true, stdout, stderr, fmt.Sprintf("encode json: %v", err))
+		}
+	default:
+		fmt.Fprintf(stdout, "%s", view.FormatHuman())
+	}
+	return ExitPass
+}
