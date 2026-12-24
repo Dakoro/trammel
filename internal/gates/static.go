@@ -48,33 +48,56 @@ func (g *StaticGate) Run(ctx context.Context, ec EvalContext) (Result, error) {
 		res.Findings = append(res.Findings, findings...)
 	}
 
-	// 2. Static commands via Runner (fail-fast unless KeepGoing is true).
+	// 2. Static commands via Runner (fail-fast on blocking failures unless KeepGoing is true).
 	for _, cmdRule := range ec.Contract.Gates.Static.Commands {
-		outcome, finding, err := runCommandRule(ctx, ec, cmdRule)
+		outcome, finding, err := runCommandInDir(ctx, ec, cmdRule.ID, cmdRule.Cmd, cmdRule.Timeout.Effective(), ec.WorktreeDir)
 		if err != nil {
 			return res, err
 		}
+		isAdvisory := contract.IsAdvisorySeverity(cmdRule.Severity)
+		if isAdvisory {
+			outcome.Severity = contract.SeverityAdvisory
+		}
 		res.Commands = append(res.Commands, outcome)
 		if finding != nil {
+			if isAdvisory {
+				finding.Severity = contract.SeverityAdvisory
+			}
 			res.Findings = append(res.Findings, *finding)
-			if !ec.KeepGoing {
+			if !isAdvisory && !ec.KeepGoing {
 				break
 			}
 		}
 	}
 
+	blockingCount := 0
+	advisoryCount := 0
+	for _, f := range res.Findings {
+		if contract.IsAdvisorySeverity(f.Severity) {
+			advisoryCount++
+		} else {
+			blockingCount++
+		}
+	}
+
 	res.DurationMS = time.Since(start).Milliseconds()
-	if len(res.Findings) > 0 {
+	if blockingCount > 0 {
 		res.Status = StatusFail
 		if len(res.Commands) < len(ec.Contract.Gates.Static.Commands) {
 			res.Summary = fmt.Sprintf("%d static violation(s) (%d/%d command(s) executed; stopped fail-fast)",
-				len(res.Findings), len(res.Commands), len(ec.Contract.Gates.Static.Commands))
+				blockingCount, len(res.Commands), len(ec.Contract.Gates.Static.Commands))
 		} else {
-			res.Summary = fmt.Sprintf("%d static violation(s)", len(res.Findings))
+			res.Summary = fmt.Sprintf("%d static violation(s)", blockingCount)
+		}
+		if advisoryCount > 0 {
+			res.Summary += fmt.Sprintf(" (%d advisory warning(s))", advisoryCount)
 		}
 	} else {
 		res.Summary = fmt.Sprintf("%d regex rule(s), %d command(s) passed",
 			len(ec.Contract.Gates.Static.Regex), len(ec.Contract.Gates.Static.Commands))
+		if advisoryCount > 0 {
+			res.Summary += fmt.Sprintf(" (%d advisory warning(s))", advisoryCount)
+		}
 	}
 	return res, nil
 }
@@ -171,6 +194,10 @@ func evaluateRegexRules(root *os.Root, rules []contract.RegexRule, diff *gitwt.D
 		}
 
 		for _, r := range applicable {
+			severity := ""
+			if contract.IsAdvisorySeverity(r.Severity) {
+				severity = contract.SeverityAdvisory
+			}
 			locs := r.Compiled.FindAllIndex(data, -1)
 			for _, loc := range locs {
 				lineNum := 1 + bytes.Count(data[:loc[0]], []byte{'\n'})
@@ -179,10 +206,11 @@ func evaluateRegexRules(root *os.Root, rules []contract.RegexRule, diff *gitwt.D
 					msg = fmt.Sprintf("matched forbidden pattern %q", r.Forbid)
 				}
 				findings = append(findings, Finding{
-					RuleID:  r.ID,
-					Path:    rel,
-					Line:    lineNum,
-					Message: msg,
+					RuleID:   r.ID,
+					Severity: severity,
+					Path:     rel,
+					Line:     lineNum,
+					Message:  msg,
 				})
 			}
 		}

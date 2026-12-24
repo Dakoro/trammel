@@ -511,6 +511,9 @@ func firstFailedGate(v report.Verdict) (string, []string) {
 			ids := make([]string, 0, len(g.Findings))
 			seen := make(map[string]struct{}, len(g.Findings))
 			for _, f := range g.Findings {
+				if contract.IsAdvisorySeverity(f.Severity) {
+					continue
+				}
 				if _, ok := seen[f.RuleID]; !ok {
 					seen[f.RuleID] = struct{}{}
 					ids = append(ids, f.RuleID)

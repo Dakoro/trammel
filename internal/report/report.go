@@ -231,7 +231,11 @@ func FormatHuman(v Verdict) string {
 						loc = fmt.Sprintf(" %s", f.Path)
 					}
 				}
-				fmt.Fprintf(&b, "    - (%s)%s: %s\n", f.RuleID, loc, f.Message)
+				if contract.IsAdvisorySeverity(f.Severity) {
+					fmt.Fprintf(&b, "    - [ADVISORY] (%s)%s: %s\n", f.RuleID, loc, f.Message)
+				} else {
+					fmt.Fprintf(&b, "    - (%s)%s: %s\n", f.RuleID, loc, f.Message)
+				}
 			}
 			for _, c := range g.Commands {
 				if c.Status == gates.StatusFail {

@@ -100,7 +100,7 @@ exit 0
 		},
 		Gates: contract.Gates{
 			Static: contract.StaticGate{
-				Commands: []contract.CommandRule{
+				Commands: []contract.StaticCommand{
 					{ID: "static-1", Cmd: []string{"echo", "${WORKTREE}/static"}},
 				},
 			},

@@ -66,7 +66,7 @@ const (
 	ExitFail  = 1
 	ExitError = 2
 
-	Version = "0.3.0"
+	Version = "0.3.1"
 )
 
 // Run executes the trammel CLI with explicit streams and returns the process exit code.

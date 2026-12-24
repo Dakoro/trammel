@@ -143,16 +143,19 @@ func Open(dbPath string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	pragmas := []string{
-		"PRAGMA journal_mode=WAL;",
-		"PRAGMA busy_timeout=5000;",
-		"PRAGMA foreign_keys=ON;",
+	// Apply busy_timeout first so subsequent PRAGMAs (including WAL activation)
+	// and concurrent schema migrations wait instead of failing immediately with SQLITE_BUSY.
+	if _, err := db.Exec("PRAGMA busy_timeout=5000;"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("apply PRAGMA busy_timeout=5000;: %w", err)
 	}
-	for _, p := range pragmas {
-		if _, err := db.Exec(p); err != nil {
-			_ = db.Close()
-			return nil, fmt.Errorf("apply %s: %w", p, err)
-		}
+	if err := ensureWALMode(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("apply PRAGMA journal_mode=WAL;: %w", err)
+	}
+	if _, err := db.Exec("PRAGMA foreign_keys=ON;"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("apply PRAGMA foreign_keys=ON;: %w", err)
 	}
 
 	s := &Store{db: db, path: absPath}
@@ -205,13 +208,13 @@ func OpenReadOnly(dbPath string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	if _, err := db.Exec("PRAGMA query_only = ON;"); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("enable PRAGMA query_only: %w", err)
-	}
 	if _, err := db.Exec("PRAGMA busy_timeout = 5000;"); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("set busy_timeout: %w", err)
+	}
+	if _, err := db.Exec("PRAGMA query_only = ON;"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("enable PRAGMA query_only: %w", err)
 	}
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
@@ -251,7 +254,79 @@ func (s *Store) SchemaVersion() (int, error) {
 	return int(v.Int64), nil
 }
 
+func isSQLiteBusy(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "sqlite_busy") || strings.Contains(msg, "database is locked")
+}
+
+// ensureWALMode transitions the database into WAL mode, retrying boundedly on
+// SQLITE_BUSY when multiple processes open a brand-new database simultaneously
+// (SQLite can return SQLITE_BUSY immediately during journal mode transitions
+// without invoking busy_timeout).
+func ensureWALMode(db *sql.DB) error {
+	deadline := time.Now().Add(5 * time.Second)
+	backoff := 10 * time.Millisecond
+	for {
+		var cur string
+		if err := db.QueryRow("PRAGMA journal_mode;").Scan(&cur); err == nil && strings.EqualFold(cur, "wal") {
+			return nil
+		}
+		var mode string
+		err := db.QueryRow("PRAGMA journal_mode=WAL;").Scan(&mode)
+		if err == nil {
+			return nil
+		}
+		if !isSQLiteBusy(err) || time.Now().After(deadline) {
+			return err
+		}
+		time.Sleep(backoff)
+		if backoff < 100*time.Millisecond {
+			backoff *= 2
+		}
+	}
+}
+
 func (s *Store) migrate() error {
+	// Fast path: if schema_migrations already exists and is at currentSchemaVersion,
+	// avoid taking an immediate write lock on every Open().
+	var fastVer sql.NullInt64
+	if err := s.db.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&fastVer); err == nil && fastVer.Valid {
+		v := int(fastVer.Int64)
+		if v > currentSchemaVersion {
+			return fmt.Errorf("database schema version %d is newer than supported version %d", v, currentSchemaVersion)
+		}
+		if v == currentSchemaVersion {
+			return nil
+		}
+	}
+
+	// Acquire an IMMEDIATE write transaction on our single connection so concurrent
+	// Open() callers serialize cleanly via busy_timeout without deferred-upgrade SQLITE_BUSY.
+	deadline := time.Now().Add(5 * time.Second)
+	backoff := 10 * time.Millisecond
+	for {
+		_, err := s.db.Exec("BEGIN IMMEDIATE;")
+		if err == nil {
+			break
+		}
+		if !isSQLiteBusy(err) || time.Now().After(deadline) {
+			return fmt.Errorf("begin immediate migration: %w", err)
+		}
+		time.Sleep(backoff)
+		if backoff < 100*time.Millisecond {
+			backoff *= 2
+		}
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = s.db.Exec("ROLLBACK;")
+		}
+	}()
+
 	if _, err := s.db.Exec(`
 CREATE TABLE IF NOT EXISTS schema_migrations (
 	version INTEGER PRIMARY KEY,
@@ -267,15 +342,8 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 	if curVersion > currentSchemaVersion {
 		return fmt.Errorf("database schema version %d is newer than supported version %d", curVersion, currentSchemaVersion)
 	}
-	if curVersion == currentSchemaVersion {
-		return nil
-	}
 
 	if curVersion < 1 {
-		tx, err := s.db.Begin()
-		if err != nil {
-			return err
-		}
 		stmts := []string{
 			`CREATE TABLE IF NOT EXISTS runs (
 				id TEXT PRIMARY KEY,
@@ -334,28 +402,19 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 			);`,
 		}
 		for _, stmt := range stmts {
-			if _, err := tx.Exec(stmt); err != nil {
-				_ = tx.Rollback()
+			if _, err := s.db.Exec(stmt); err != nil {
 				return fmt.Errorf("apply migration v1: %w", err)
 			}
 		}
-		if _, err := tx.Exec(
-			"INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+		if _, err := s.db.Exec(
+			"INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
 			1, time.Now().UTC().Format(time.RFC3339),
 		); err != nil {
-			_ = tx.Rollback()
 			return fmt.Errorf("record migration v1: %w", err)
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit migration v1: %w", err)
 		}
 	}
 
 	if curVersion < 2 {
-		tx, err := s.db.Begin()
-		if err != nil {
-			return err
-		}
 		stmts := []string{
 			`CREATE TABLE IF NOT EXISTS run_diffs (
 				diff_sha256 TEXT PRIMARY KEY,
@@ -378,23 +437,22 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 			`CREATE INDEX IF NOT EXISTS idx_promotions_promoted_at ON promotions(promoted_at DESC);`,
 		}
 		for _, stmt := range stmts {
-			if _, err := tx.Exec(stmt); err != nil {
-				_ = tx.Rollback()
+			if _, err := s.db.Exec(stmt); err != nil {
 				return fmt.Errorf("apply migration v2: %w", err)
 			}
 		}
-		if _, err := tx.Exec(
-			"INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+		if _, err := s.db.Exec(
+			"INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
 			2, time.Now().UTC().Format(time.RFC3339),
 		); err != nil {
-			_ = tx.Rollback()
 			return fmt.Errorf("record migration v2: %w", err)
-		}
-		if err := tx.Commit(); err != nil {
-			return fmt.Errorf("commit migration v2: %w", err)
 		}
 	}
 
+	if _, err := s.db.Exec("COMMIT;"); err != nil {
+		return fmt.Errorf("commit migrations: %w", err)
+	}
+	committed = true
 	return nil
 }
 
@@ -621,7 +679,13 @@ func BuildDeadEndFromVerdict(publicVerdict report.Verdict, prov Provenance) (Dea
 	}
 
 	ruleID := ""
-	if len(failedGate.Findings) > 0 {
+	for _, f := range failedGate.Findings {
+		if !contract.IsAdvisorySeverity(f.Severity) {
+			ruleID = f.RuleID
+			break
+		}
+	}
+	if ruleID == "" && len(failedGate.Findings) > 0 {
 		ruleID = failedGate.Findings[0].RuleID
 	}
 
@@ -679,12 +743,23 @@ func BuildDeadEndFromVerdict(publicVerdict report.Verdict, prov Provenance) (Dea
 
 func formatCounterexample(gr gates.Result) string {
 	var parts []string
+	var blockingFindings []gates.Finding
+	for _, f := range gr.Findings {
+		if !contract.IsAdvisorySeverity(f.Severity) {
+			blockingFindings = append(blockingFindings, f)
+		}
+	}
+	sourceFindings := blockingFindings
+	if len(sourceFindings) == 0 {
+		sourceFindings = gr.Findings
+	}
+
 	maxFindings := 5
-	if len(gr.Findings) < maxFindings {
-		maxFindings = len(gr.Findings)
+	if len(sourceFindings) < maxFindings {
+		maxFindings = len(sourceFindings)
 	}
 	for i := 0; i < maxFindings; i++ {
-		f := gr.Findings[i]
+		f := sourceFindings[i]
 		loc := ""
 		if f.Path != "" {
 			if f.Line > 0 {
@@ -695,12 +770,12 @@ func formatCounterexample(gr gates.Result) string {
 		}
 		parts = append(parts, fmt.Sprintf("(%s)%s: %s", f.RuleID, loc, strings.TrimSpace(f.Message)))
 	}
-	if len(gr.Findings) > maxFindings {
-		parts = append(parts, fmt.Sprintf("(+%d more findings)", len(gr.Findings)-maxFindings))
+	if len(sourceFindings) > maxFindings {
+		parts = append(parts, fmt.Sprintf("(+%d more findings)", len(sourceFindings)-maxFindings))
 	}
 
 	for _, c := range gr.Commands {
-		if c.Status == gates.StatusFail {
+		if c.Status == gates.StatusFail && !contract.IsAdvisorySeverity(c.Severity) {
 			if out := strings.TrimSpace(c.Stdout); out != "" {
 				parts = append(parts, fmt.Sprintf("stdout[%s]: %s", c.ID, out))
 			}

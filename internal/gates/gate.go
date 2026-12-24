@@ -21,15 +21,17 @@ const (
 
 // Finding describes a specific rule violation reported by a gate.
 type Finding struct {
-	RuleID  string `json:"rule_id"`
-	Path    string `json:"path,omitempty"`
-	Line    int    `json:"line,omitempty"`
-	Message string `json:"message"`
+	RuleID   string `json:"rule_id"`
+	Severity string `json:"severity,omitempty"`
+	Path     string `json:"path,omitempty"`
+	Line     int    `json:"line,omitempty"`
+	Message  string `json:"message"`
 }
 
 // CommandOutcome records the bounded execution result of one command rule.
 type CommandOutcome struct {
 	ID              string   `json:"id"`
+	Severity        string   `json:"severity,omitempty"`
 	Cmd             []string `json:"cmd,omitempty"`
 	Status          Status   `json:"status"`
 	ExitCode        int      `json:"exit_code"`

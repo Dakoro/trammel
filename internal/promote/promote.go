@@ -28,11 +28,18 @@ const (
 
 	ReasonTOCTOUMismatch = "promote.toctou_mismatch"
 	ReasonTOCTOUDrift    = "promote.toctou_drift"
+	ReasonDBRecordFailed = "promote.db_record_failed"
+	ReasonRollbackFailed = "promote.rollback_failed"
 
 	ExitPass  = 0
 	ExitFail  = 1
 	ExitError = 2
 )
+
+type promoteTestHooks struct {
+	afterLockAcquired     func(ctx context.Context) error
+	beforeRecordPromotion func(ctx context.Context, rec store.PromotionRecord) error
+}
 
 // VerifyFunc executes a fresh --stage final verification pinned to (baseSHA, rawDiff).
 type VerifyFunc func(ctx context.Context, c *contract.Contract, rawDiff []byte, baseSHA, disclosure string) (report.Verdict, error)
@@ -59,6 +66,10 @@ type Options struct {
 	// TestHookAfterVerify is an optional test-only hook executed after fresh
 	// verification passes and before acquiring the exclusive repository lock.
 	TestHookAfterVerify func(ctx context.Context) error
+
+	// testHooks holds internal fault-injection and synchronization hooks used
+	// exclusively by unit/concurrency tests via export_test.go.
+	testHooks *promoteTestHooks
 }
 
 // Result is the structured report emitted by `trammel promote`.
@@ -282,11 +293,11 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 	diffSHA256 := report.DiffSHA256(rawDiff)
 	res.DiffSHA256 = diffSHA256
 
-	recordPromo := func(status, newSHA string) {
+	recordPromo := func(status, newSHA string) error {
 		if st == nil {
-			return
+			return nil
 		}
-		promoID, rerr := st.RecordPromotion(store.PromotionRecord{
+		rec := store.PromotionRecord{
 			ContractName:   c.Name,
 			ContractSHA256: c.SHA256,
 			BaseSHA:        baseSHA,
@@ -295,10 +306,21 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 			Mode:           opts.Mode,
 			RunID:          res.RunID,
 			Status:         status,
-		})
-		if rerr == nil {
-			res.PromotionID = promoID
 		}
+		if opts.testHooks != nil && opts.testHooks.beforeRecordPromotion != nil {
+			if herr := opts.testHooks.beforeRecordPromotion(ctx, rec); herr != nil {
+				return herr
+			}
+		}
+		promoID, rerr := st.RecordPromotion(rec)
+		if rerr != nil {
+			return rerr
+		}
+		res.PromotionID = promoID
+		return nil
+	}
+	recordPromoBestEffort := func(status, newSHA string) {
+		_ = recordPromo(status, newSHA)
 	}
 
 	// 3. Fresh verification (--stage final) pinned to (baseSHA, rawDiff).
@@ -326,7 +348,7 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 	}
 
 	if execErr != nil || publicVerdict.Status == report.VerdictError {
-		recordPromo(store.PromotionStatusError, "")
+		recordPromoBestEffort(store.PromotionStatusError, "")
 		errMsg := publicVerdict.Error
 		if errMsg == "" && execErr != nil {
 			errMsg = execErr.Error()
@@ -335,7 +357,7 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 	}
 
 	if publicVerdict.Status == report.VerdictFail {
-		recordPromo(store.PromotionStatusRejected, "")
+		recordPromoBestEffort(store.PromotionStatusRejected, "")
 		res.Status = StatusRejected
 		return res, ExitFail
 	}
@@ -345,6 +367,11 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 		if err := opts.TestHookAfterVerify(ctx); err != nil {
 			return makeError(res, "", fmt.Sprintf("test hook error: %v", err))
 		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		recordPromoBestEffort(store.PromotionStatusError, "")
+		return makeError(res, "", fmt.Sprintf("promotion cancelled before lock: %v", err))
 	}
 
 	// 4. Exclusive cross-process lock & anti-TOCTOU re-verification.
@@ -357,23 +384,35 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 		lockDir = filepath.Dir(absDB)
 	}
 
-	unlock, err := acquireRepoLock(lockDir, c.CanonicalRepo)
+	unlock, err := acquireRepoLock(ctx, lockDir, c.CanonicalRepo)
 	if err != nil {
-		recordPromo(store.PromotionStatusError, "")
+		recordPromoBestEffort(store.PromotionStatusError, "")
 		return makeError(res, "", err.Error())
 	}
 	defer func() {
 		_ = unlock()
 	}()
 
+	if opts.testHooks != nil && opts.testHooks.afterLockAcquired != nil {
+		if err := opts.testHooks.afterLockAcquired(ctx); err != nil {
+			recordPromoBestEffort(store.PromotionStatusError, "")
+			return makeError(res, "", fmt.Sprintf("under-lock hook error: %v", err))
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		recordPromoBestEffort(store.PromotionStatusError, "")
+		return makeError(res, "", fmt.Sprintf("promotion cancelled under lock: %v", err))
+	}
+
 	// Re-check HEAD, target branch, repo cleanliness, and full contract + held_out tree under lock.
 	curHead, err := gitwt.ResolveRef(ctx, c.CanonicalRepo, "HEAD")
 	if err != nil {
-		recordPromo(store.PromotionStatusError, "")
+		recordPromoBestEffort(store.PromotionStatusError, "")
 		return makeError(res, ReasonTOCTOUDrift, fmt.Sprintf("re-resolve HEAD under lock failed: %v", err))
 	}
 	if curHead != baseSHA {
-		recordPromo(store.PromotionStatusError, "")
+		recordPromoBestEffort(store.PromotionStatusError, "")
 		return makeError(res, ReasonTOCTOUDrift,
 			fmt.Sprintf("HEAD moved during verification (%s -> %s)", baseSHA, curHead))
 	}
@@ -381,50 +420,66 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 	if opts.TargetBranch != "" {
 		curBranch, err := gitwt.CurrentBranch(ctx, c.CanonicalRepo)
 		if err != nil {
-			recordPromo(store.PromotionStatusError, "")
+			recordPromoBestEffort(store.PromotionStatusError, "")
 			return makeError(res, ReasonTOCTOUDrift, fmt.Sprintf("re-check current branch under lock failed: %v", err))
 		}
 		if curBranch != opts.TargetBranch {
-			recordPromo(store.PromotionStatusError, "")
+			recordPromoBestEffort(store.PromotionStatusError, "")
 			return makeError(res, ReasonTOCTOUDrift,
 				fmt.Sprintf("checked-out branch changed during verification (%q -> %q)", opts.TargetBranch, curBranch))
 		}
 	}
 
 	if err := gitwt.CheckRepoClean(ctx, c.CanonicalRepo); err != nil {
-		recordPromo(store.PromotionStatusError, "")
+		recordPromoBestEffort(store.PromotionStatusError, "")
 		return makeError(res, ReasonTOCTOUDrift, fmt.Sprintf("repository became dirty during verification: %v", err))
 	}
 
 	reloaded, err := contract.Load(opts.ContractPath, loadOpts)
 	if err != nil {
-		recordPromo(store.PromotionStatusError, "")
+		recordPromoBestEffort(store.PromotionStatusError, "")
 		return makeError(res, ReasonTOCTOUDrift, fmt.Sprintf("reload contract under lock failed: %v", err))
 	}
 	if reloaded.SHA256 != c.SHA256 {
-		recordPromo(store.PromotionStatusError, "")
+		recordPromoBestEffort(store.PromotionStatusError, "")
 		return makeError(res, ReasonTOCTOUDrift,
 			fmt.Sprintf("contract or held_out tree changed during verification (%s -> %s)", c.SHA256, reloaded.SHA256))
 	}
 
 	// 5. Atomic application, rollback & recording (under lock).
 	if opts.DryRun {
+		if err := recordPromo(store.PromotionStatusReady, ""); err != nil {
+			return makeError(res, ReasonDBRecordFailed, fmt.Sprintf("record dry-run promotion in --db failed: %v", err))
+		}
 		res.Status = StatusReady
-		recordPromo(store.PromotionStatusReady, "")
 		return res, ExitPass
+	}
+
+	if err := ctx.Err(); err != nil {
+		recordPromoBestEffort(store.PromotionStatusError, "")
+		return makeError(res, "", fmt.Sprintf("promotion cancelled before apply: %v", err))
 	}
 
 	switch opts.Mode {
 	case ModeApply:
 		if err := gitwt.ApplyDiffToRepo(ctx, c.CanonicalRepo, rawDiff, false); err != nil {
-			recordPromo(store.PromotionStatusError, "")
+			recordPromoBestEffort(store.PromotionStatusError, "")
 			return makeError(res, "", err.Error())
 		}
 		res.NewSHA = ""
+		if err := recordPromo(store.PromotionStatusPromoted, ""); err != nil {
+			rbCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			rbErr := rollbackAppliedWorkingTree(rbCtx, c.CanonicalRepo, baseSHA, rawDiff)
+			cancel()
+			if rbErr != nil {
+				return makeError(res, ReasonRollbackFailed, fmt.Sprintf("record promotion in --db failed (%v) and working tree rollback failed: %v", err, rbErr))
+			}
+			return makeError(res, ReasonDBRecordFailed, fmt.Sprintf("record promotion in --db failed (%v); rolled back working tree cleanly to %s", err, baseSHA))
+		}
 
 	case ModeCommit:
 		if err := gitwt.ApplyDiffToRepo(ctx, c.CanonicalRepo, rawDiff, true); err != nil {
-			recordPromo(store.PromotionStatusError, "")
+			recordPromoBestEffort(store.PromotionStatusError, "")
 			return makeError(res, "", err.Error())
 		}
 		msg := BuildCommitMessage(opts.CommitMessage, c.Name, c.SHA256, baseSHA, diffSHA256)
@@ -433,26 +488,92 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 			rbCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			rbErr := gitwt.ResetHard(rbCtx, c.CanonicalRepo, baseSHA)
 			cancel()
-			recordPromo(store.PromotionStatusError, "")
+			recordPromoBestEffort(store.PromotionStatusError, "")
 			if rbErr != nil {
-				return makeError(res, "", fmt.Sprintf("%v (rollback reset --hard %s also failed: %v)", err, baseSHA, rbErr))
+				return makeError(res, ReasonRollbackFailed, fmt.Sprintf("%v (rollback reset --hard %s also failed: %v)", err, baseSHA, rbErr))
 			}
 			return makeError(res, "", fmt.Sprintf("%v (rolled back cleanly to %s)", err, baseSHA))
 		}
 		res.NewSHA = newSHA
+		if err := recordPromo(store.PromotionStatusPromoted, newSHA); err != nil {
+			rbCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			rbErr := gitwt.ResetHard(rbCtx, c.CanonicalRepo, baseSHA)
+			cancel()
+			if rbErr != nil {
+				return makeError(res, ReasonRollbackFailed, fmt.Sprintf("record promotion in --db failed (%v) and rollback reset --hard %s also failed: %v", err, baseSHA, rbErr))
+			}
+			res.NewSHA = ""
+			return makeError(res, ReasonDBRecordFailed, fmt.Sprintf("record promotion in --db failed (%v); rolled back cleanly to %s", err, baseSHA))
+		}
 
 	case ModeFFMerge:
 		newSHA, err := gitwt.FastForwardMerge(ctx, c.CanonicalRepo, branchSHA)
 		if err != nil {
-			recordPromo(store.PromotionStatusError, "")
+			recordPromoBestEffort(store.PromotionStatusError, "")
 			return makeError(res, "", err.Error())
 		}
 		res.NewSHA = newSHA
+		if err := recordPromo(store.PromotionStatusPromoted, newSHA); err != nil {
+			rbCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			rbErr := gitwt.ResetHard(rbCtx, c.CanonicalRepo, baseSHA)
+			cancel()
+			if rbErr != nil {
+				return makeError(res, ReasonRollbackFailed, fmt.Sprintf("record promotion in --db failed (%v) and rollback reset --hard %s also failed: %v", err, baseSHA, rbErr))
+			}
+			res.NewSHA = ""
+			return makeError(res, ReasonDBRecordFailed, fmt.Sprintf("record promotion in --db failed (%v); rolled back cleanly to %s", err, baseSHA))
+		}
 	}
 
 	res.Status = StatusPromoted
-	recordPromo(store.PromotionStatusPromoted, res.NewSHA)
 	return res, ExitPass
+}
+
+// rollbackAppliedWorkingTree restores a repository after a failed --mode apply
+// promotion by resetting tracked files to baseSHA, deleting any newly created
+// files introduced by rawDiff (and empty parent directories), running git clean -fd,
+// and verifying the repository is strictly clean.
+func rollbackAppliedWorkingTree(ctx context.Context, canonRepo, baseSHA string, rawDiff []byte) error {
+	var errs []error
+	if err := gitwt.ResetHard(ctx, canonRepo, baseSHA); err != nil {
+		errs = append(errs, err)
+	}
+	if parsed, err := gitwt.ParseDiff(rawDiff); err == nil {
+		for _, f := range parsed.Files {
+			if (!f.IsNew && !f.IsRename && !f.IsCopy) || f.NewPath == "" {
+				continue
+			}
+			target := filepath.Join(canonRepo, filepath.FromSlash(f.NewPath))
+			if !contract.IsPathWithin(canonRepo, target) {
+				continue
+			}
+			if rmErr := os.Remove(target); rmErr != nil && !os.IsNotExist(rmErr) {
+				errs = append(errs, fmt.Errorf("remove newly applied file %q: %w", f.NewPath, rmErr))
+			}
+			// Remove newly empty parent directories created by the patch, stopping at canonRepo.
+			dir := filepath.Dir(target)
+			for dir != canonRepo && contract.IsPathWithin(canonRepo, dir) {
+				if os.Remove(dir) != nil {
+					break
+				}
+				dir = filepath.Dir(dir)
+			}
+		}
+	}
+	if err := gitwt.CleanUntracked(ctx, canonRepo); err != nil {
+		errs = append(errs, err)
+	}
+	if err := gitwt.CheckRepoClean(ctx, canonRepo); err != nil {
+		errs = append(errs, err)
+	}
+	if len(errs) > 0 {
+		var msgs []string
+		for _, e := range errs {
+			msgs = append(msgs, e.Error())
+		}
+		return fmt.Errorf("%s", strings.Join(msgs, "; "))
+	}
+	return nil
 }
 
 // FormatJSON marshals a promote Result as indented JSON.

@@ -162,6 +162,10 @@ func validateAndFinalize(c *Contract) error {
 		if r.Forbid == "" {
 			return fmt.Errorf("gates.static.regex[%q]: forbid regex is required", r.ID)
 		}
+		if !ValidSeverity(r.Severity) {
+			return fmt.Errorf("gates.static.regex[%q]: severity must be %q or %q (got %q)",
+				r.ID, SeverityBlocking, SeverityAdvisory, r.Severity)
+		}
 		compiled, err := regexp.Compile(r.Forbid)
 		if err != nil {
 			return fmt.Errorf("gates.static.regex[%q]: invalid RE2 regex %q: %w", r.ID, r.Forbid, err)
@@ -170,7 +174,7 @@ func validateAndFinalize(c *Contract) error {
 	}
 
 	// Static command rules.
-	if err := validateCommandRules("gates.static.commands", c.Gates.Static.Commands, staticIDs); err != nil {
+	if err := validateStaticCommands(c.Gates.Static.Commands, staticIDs); err != nil {
 		return err
 	}
 
@@ -347,6 +351,34 @@ func validateJSONPath(p string) error {
 	for _, seg := range segs {
 		if seg == "" {
 			return fmt.Errorf("json_path %q contains an empty segment", p)
+		}
+	}
+	return nil
+}
+
+func validateStaticCommands(rules []StaticCommand, seen map[string]struct{}) error {
+	for i := range rules {
+		r := &rules[i]
+		if strings.TrimSpace(r.ID) == "" {
+			return fmt.Errorf("gates.static.commands[%d]: id is required", i)
+		}
+		if _, dup := seen[r.ID]; dup {
+			return fmt.Errorf("gates.static.commands: duplicate rule id %q", r.ID)
+		}
+		seen[r.ID] = struct{}{}
+
+		if len(r.Cmd) == 0 || strings.TrimSpace(r.Cmd[0]) == "" {
+			return fmt.Errorf("gates.static.commands[%q]: cmd must have at least one non-empty argument", r.ID)
+		}
+		if r.Timeout.Set && r.Timeout.Duration <= 0 {
+			return fmt.Errorf("gates.static.commands[%q]: timeout must be positive (got %s)", r.ID, r.Timeout.Duration)
+		}
+		if !r.Timeout.Set {
+			r.Timeout.Duration = DefaultCommandTimeout
+		}
+		if !ValidSeverity(r.Severity) {
+			return fmt.Errorf("gates.static.commands[%q]: severity must be %q or %q (got %q)",
+				r.ID, SeverityBlocking, SeverityAdvisory, r.Severity)
 		}
 	}
 	return nil

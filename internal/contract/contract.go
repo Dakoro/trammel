@@ -42,6 +42,9 @@ const (
 
 	DefaultSandboxWorkdir      = "/work"
 	DefaultSandboxOpenShellBin = "openshell"
+
+	SeverityBlocking = "blocking"
+	SeverityAdvisory = "advisory"
 )
 
 // Duration wraps time.Duration for strict TOML text decoding and canonical JSON output.
@@ -186,8 +189,8 @@ type Gates struct {
 }
 
 type StaticGate struct {
-	Regex    []RegexRule   `toml:"regex" json:"regex"`
-	Commands []CommandRule `toml:"commands" json:"commands"`
+	Regex    []RegexRule     `toml:"regex" json:"regex"`
+	Commands []StaticCommand `toml:"commands" json:"commands"`
 }
 
 type RegexRule struct {
@@ -195,7 +198,15 @@ type RegexRule struct {
 	AppliesTo []string       `toml:"applies_to" json:"applies_to"`
 	Forbid    string         `toml:"forbid" json:"forbid"`
 	Reason    string         `toml:"reason" json:"reason"`
+	Severity  string         `toml:"severity" json:"severity,omitempty"`
 	Compiled  *regexp.Regexp `toml:"-" json:"-"`
+}
+
+type StaticCommand struct {
+	ID       string   `toml:"id" json:"id"`
+	Cmd      []string `toml:"cmd" json:"cmd"`
+	Timeout  Duration `toml:"timeout" json:"timeout"`
+	Severity string   `toml:"severity" json:"severity,omitempty"`
 }
 
 type CommandRule struct {
@@ -292,6 +303,16 @@ func ValidSandboxDriver(d string) bool {
 // ValidSandboxNetwork reports whether n is a supported sandbox network policy.
 func ValidSandboxNetwork(n string) bool {
 	return n == SandboxNetworkNone || n == SandboxNetworkHost
+}
+
+// ValidSeverity reports whether s is a valid static rule severity ("" defaults to blocking).
+func ValidSeverity(s string) bool {
+	return s == "" || s == SeverityBlocking || s == SeverityAdvisory
+}
+
+// IsAdvisorySeverity reports whether s marks a non-blocking advisory static rule.
+func IsAdvisorySeverity(s string) bool {
+	return s == SeverityAdvisory
 }
 
 // HasRepoPlaceholder reports whether s references the host-only ${REPO} placeholder.

@@ -109,7 +109,7 @@ func (c *Contract) Inspect() PublicInspection {
 		Gates: PublicGates{
 			Static: StaticGate{
 				Regex:    append([]RegexRule(nil), c.Gates.Static.Regex...),
-				Commands: append([]CommandRule(nil), c.Gates.Static.Commands...),
+				Commands: append([]StaticCommand(nil), c.Gates.Static.Commands...),
 			},
 			Frozen: append([]CommandRule(nil), c.Gates.Frozen...),
 			HeldOut: PublicHeldOut{
@@ -178,11 +178,19 @@ func (p PublicInspection) FormatHuman() string {
 	fmt.Fprintf(&b, "\n[gates]\n")
 	fmt.Fprintf(&b, "  static.regex:    %d rule(s)\n", len(p.Gates.Static.Regex))
 	for _, r := range p.Gates.Static.Regex {
-		fmt.Fprintf(&b, "    - %s (applies_to=%v): %s\n", r.ID, r.AppliesTo, r.Reason)
+		if r.Severity != "" {
+			fmt.Fprintf(&b, "    - %s (applies_to=%v, severity=%s): %s\n", r.ID, r.AppliesTo, r.Severity, r.Reason)
+		} else {
+			fmt.Fprintf(&b, "    - %s (applies_to=%v): %s\n", r.ID, r.AppliesTo, r.Reason)
+		}
 	}
 	fmt.Fprintf(&b, "  static.commands: %d command(s)\n", len(p.Gates.Static.Commands))
 	for _, cmd := range p.Gates.Static.Commands {
-		fmt.Fprintf(&b, "    - %s (timeout=%s)\n", cmd.ID, cmd.Timeout.Effective())
+		if cmd.Severity != "" {
+			fmt.Fprintf(&b, "    - %s (timeout=%s, severity=%s)\n", cmd.ID, cmd.Timeout.Effective(), cmd.Severity)
+		} else {
+			fmt.Fprintf(&b, "    - %s (timeout=%s)\n", cmd.ID, cmd.Timeout.Effective())
+		}
 	}
 	fmt.Fprintf(&b, "  frozen:          %d command(s)\n", len(p.Gates.Frozen))
 	for _, cmd := range p.Gates.Frozen {

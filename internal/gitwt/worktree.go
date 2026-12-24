@@ -78,11 +78,15 @@ func CreateWorktree(ctx context.Context, repoDir, baseSHA string) (*Worktree, er
 
 	unlock := lockRepoMetadata(repoDir)
 	_, addErr := runGit(ctx, repoDir, nil, "worktree", "add", "--detach", wtDir, baseSHA)
-	unlock()
 	if addErr != nil {
 		_ = os.RemoveAll(parentDir)
+		pruneCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_, _ = runGit(pruneCtx, repoDir, nil, "worktree", "prune")
+		cancel()
+		unlock()
 		return nil, fmt.Errorf("git worktree add: %w", addErr)
 	}
+	unlock()
 
 	return &Worktree{
 		RepoDir: repoDir,
@@ -273,6 +277,15 @@ func ResetHard(ctx context.Context, repoDir, sha string) error {
 	}
 	if _, err := runGit(ctx, repoDir, nil, "reset", "--hard", sha); err != nil {
 		return fmt.Errorf("git reset --hard %s failed: %w", sha, err)
+	}
+	return nil
+}
+
+// CleanUntracked removes untracked non-ignored files and directories from repoDir
+// (`git clean -fd`). Ignored files are preserved.
+func CleanUntracked(ctx context.Context, repoDir string) error {
+	if _, err := runGit(ctx, repoDir, nil, "clean", "-fd"); err != nil {
+		return fmt.Errorf("git clean -fd failed: %w", err)
 	}
 	return nil
 }

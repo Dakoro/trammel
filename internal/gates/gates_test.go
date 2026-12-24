@@ -164,7 +164,7 @@ func TestStaticGateRegexAndOsRootEscapeBlock(t *testing.T) {
 						Compiled:  regexp.MustCompile(`//\s*nolint\b`),
 					},
 				},
-				Commands: []contract.CommandRule{
+				Commands: []contract.StaticCommand{
 					{
 						ID:  "check-true",
 						Cmd: []string{"true"},
@@ -255,10 +255,15 @@ func TestIntraGateFailFastAndKeepGoing(t *testing.T) {
 		for _, keepGoing := range []bool{false, true} {
 			wtDir := t.TempDir()
 			marker := filepath.Join(wtDir, "second_static.txt")
+			rawRules := makeRules(marker)
+			staticCmds := make([]contract.StaticCommand, len(rawRules))
+			for i, r := range rawRules {
+				staticCmds[i] = contract.StaticCommand{ID: r.ID, Cmd: r.Cmd, Timeout: r.Timeout}
+			}
 			c := &contract.Contract{
 				Gates: contract.Gates{
 					Static: contract.StaticGate{
-						Commands: makeRules(marker),
+						Commands: staticCmds,
 					},
 				},
 			}

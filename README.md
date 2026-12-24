@@ -165,7 +165,28 @@ extra_ro_mounts = []        # "<host_path>:<container_path>" mounted :ro (must n
 
 ---
 
-## Hermeticity, Quantitative Metrics, Tournaments & Ablations
+## Hermeticity, Advisory Static Gates, Quantitative Metrics, Tournaments & Ablations
+
+### Advisory Static Rules (`[gates.static]`)
+
+Both `[[gates.static.regex]]` and `[[gates.static.commands]]` accept an optional `severity = "blocking" | "advisory"` (omitting `severity` defaults to `"blocking"` and preserves the exact `contract_sha256` of existing contracts):
+
+```toml
+[[gates.static.regex]]
+id = "todo-hint"
+applies_to = ["**/*.go"]
+forbid = '\bTODO\b'
+reason = "consider resolving TODO before merge"
+severity = "advisory"
+
+[[gates.static.commands]]
+id = "extra-lint"
+cmd = ["golangci-lint", "run"]
+timeout = "30s"
+severity = "advisory"
+```
+
+Advisory rules run in both `--stage plan` and `--stage final`, emit diagnostic warnings (`[ADVISORY]` in human output, `"severity": "advisory"` in JSON and `--audit-log`), never trigger intra-gate fail-fast, never block `verify` or `promote`, and never insert entries into `dead_ends`.
 
 ### Hermeticity (`[gates.hermeticity]`)
 
