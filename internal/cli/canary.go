@@ -7,11 +7,45 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"runtime"
+	"strings"
+	"sync"
 
 	"github.com/dakoro/trammel/internal/canary"
 	"github.com/dakoro/trammel/internal/contract"
 	"github.com/dakoro/trammel/internal/report"
 )
+
+type multiCanaryFilter struct {
+	values []string
+}
+
+func (f *multiCanaryFilter) String() string {
+	return strings.Join(f.values, ",")
+}
+
+func (f *multiCanaryFilter) Set(raw string) error {
+	parts := strings.Split(raw, ",")
+	for _, p := range parts {
+		name := strings.TrimSpace(p)
+		if name == "" {
+			return fmt.Errorf("empty canary name in --only %q", raw)
+		}
+		f.values = append(f.values, name)
+	}
+	return nil
+}
+
+func defaultCanaryJobs() int {
+	n := runtime.NumCPU()
+	if n < 1 {
+		return 1
+	}
+	if n > 4 {
+		return 4
+	}
+	return n
+}
 
 func runCanary(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	jsonMode := wantsJSON(args)
@@ -27,6 +61,11 @@ func runCanary(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	repoOverride := fs.String("repo", "", "override repo path from contract")
 	baseOverride := fs.String("base", "", "override base_ref from contract")
 	format := fs.String("format", "human", "output format: human|json")
+	jobs := fs.Int("jobs", defaultCanaryJobs(), "maximum number of concurrent canary workers")
+	var onlyFilter multiCanaryFilter
+	fs.Var(&onlyFilter, "only", "comma-separated or repeated canary name(s) to run")
+	skipBaseline := fs.Bool("skip-baseline", false, "skip empty-diff baseline check (reported as SKIPPED)")
+	noProgress := fs.Bool("no-progress", false, "disable incremental progress lines on stderr in human mode")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -49,6 +88,9 @@ func runCanary(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if *format != "human" && *format != "json" {
 		return emitError(false, stdout, stderr, fmt.Sprintf("--format must be human or json (got %q)", *format))
 	}
+	if *jobs < 1 {
+		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--jobs must be >= 1 (got %d)", *jobs))
+	}
 
 	c, err := contract.Load(*contractPath, contract.LoadOptions{
 		RepoOverride:    *repoOverride,
@@ -56,6 +98,29 @@ func runCanary(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	})
 	if err != nil {
 		return emitError(jsonMode, stdout, stderr, err.Error())
+	}
+
+	if _, err := canary.SelectCanaries(c.Canaries, onlyFilter.values); err != nil {
+		return emitError(jsonMode, stdout, stderr, err.Error())
+	}
+
+	effectiveJobs := *jobs
+	if len(c.Gates.Hermeticity.ForbidHostPaths) > 0 && effectiveJobs > 1 {
+		effectiveJobs = 1
+		if !jsonMode {
+			fmt.Fprintf(stderr, "note: gates.hermeticity.forbid_host_paths is configured; forcing --jobs=1\n")
+		}
+	}
+
+	var stderrMu sync.Mutex
+	var onProgress func(canary.ProgressEvent)
+	if !jsonMode && !*noProgress {
+		onProgress = func(ev canary.ProgressEvent) {
+			stderrMu.Lock()
+			fmt.Fprintf(stderr, "[canary %d/%d] [%s] %s (%dms)\n",
+				ev.Completed, ev.Total, ev.Status, ev.Name, ev.DurationMS)
+			stderrMu.Unlock()
+		}
 	}
 
 	verifyFn := func(vctx context.Context, ct *contract.Contract, rawDiff []byte) (report.Verdict, error) {
@@ -68,7 +133,12 @@ func runCanary(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		})
 	}
 
-	rep, runErr := canary.Run(ctx, c, verifyFn)
+	rep, runErr := canary.RunWithOptions(ctx, c, verifyFn, canary.Options{
+		Jobs:         effectiveJobs,
+		Only:         onlyFilter.values,
+		SkipBaseline: *skipBaseline,
+		OnProgress:   onProgress,
+	})
 
 	if *format == "json" {
 		data, err := canary.FormatJSON(rep)

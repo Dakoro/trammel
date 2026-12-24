@@ -32,3 +32,8 @@ go.work.sum
 # Editor/IDE
 # .idea/
 # .vscode/
+
+# Build & demo artifacts
+/trammel
+/dist/
+examples/go-demo/.demo-repo/

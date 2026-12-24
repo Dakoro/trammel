@@ -66,7 +66,7 @@ const (
 	ExitFail  = 1
 	ExitError = 2
 
-	Version = "0.1.0"
+	Version = "0.1.1"
 )
 
 // Run executes the trammel CLI with explicit streams and returns the process exit code.
@@ -105,7 +105,7 @@ Usage:
   trammel init [--out trammel.toml]
   trammel inspect --contract <path> [--repo <dir>] [--base <ref>] [--format human|json]
   trammel verify --contract <path> (--diff <file|-> | --branch <ref> | --worktree <dir>) [options]
-  trammel canary --contract <path> [--repo <dir>] [--base <ref>] [--format human|json]
+  trammel canary --contract <path> [--repo <dir>] [--base <ref>] [--jobs N] [--only name,...] [--skip-baseline] [--no-progress] [--format human|json]
 
 Exit codes:
   0  PASS (or all canaries caught)

@@ -17,6 +17,27 @@ import (
 
 const maxDiffBytes = 64 * 1024 * 1024 // 64 MiB safety cap for reading diffs.
 
+// Per-repository mutex serializing git operations that mutate shared
+// repository metadata (.git/worktrees/*) such as worktree add/remove/prune,
+// while allowing diff application and gate execution to run concurrently.
+var (
+	repoMetaLocksMu sync.Mutex
+	repoMetaLocks   = make(map[string]*sync.Mutex)
+)
+
+func lockRepoMetadata(repoDir string) func() {
+	key := filepath.Clean(repoDir)
+	repoMetaLocksMu.Lock()
+	mu, ok := repoMetaLocks[key]
+	if !ok {
+		mu = &sync.Mutex{}
+		repoMetaLocks[key] = mu
+	}
+	repoMetaLocksMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
+}
+
 // Worktree represents an ephemeral detached git worktree checked out at BaseSHA.
 type Worktree struct {
 	RepoDir string
@@ -55,9 +76,12 @@ func CreateWorktree(ctx context.Context, repoDir, baseSHA string) (*Worktree, er
 	}
 	wtDir := filepath.Join(parentDir, "wt")
 
-	if _, err := runGit(ctx, repoDir, nil, "worktree", "add", "--detach", wtDir, baseSHA); err != nil {
+	unlock := lockRepoMetadata(repoDir)
+	_, addErr := runGit(ctx, repoDir, nil, "worktree", "add", "--detach", wtDir, baseSHA)
+	unlock()
+	if addErr != nil {
 		_ = os.RemoveAll(parentDir)
-		return nil, fmt.Errorf("git worktree add: %w", err)
+		return nil, fmt.Errorf("git worktree add: %w", addErr)
 	}
 
 	return &Worktree{
@@ -104,6 +128,9 @@ func (w *Worktree) Close() error {
 
 	cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
+
+	unlock := lockRepoMetadata(w.RepoDir)
+	defer unlock()
 
 	var errs []error
 	if _, err := runGit(cleanupCtx, w.RepoDir, nil, "worktree", "remove", "--force", w.Dir); err != nil {

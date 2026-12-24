@@ -332,3 +332,76 @@ func TestIntraGateFailFastAndKeepGoing(t *testing.T) {
 		}
 	})
 }
+
+func TestHeldOutGateSafeRecursiveUnmountWithTempSubdir(t *testing.T) {
+	hostDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(hostDir, "test_secret.py"), []byte("# held-out\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "must_survive.txt")
+	if err := os.WriteFile(outsideFile, []byte("precious\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	wtDir := t.TempDir()
+	// Pre-existing parent dir in worktree should remain intact when mount_to is a child.
+	existingParent := filepath.Join(wtDir, "existing")
+	if err := os.MkdirAll(existingParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	keepFile := filepath.Join(existingParent, "keep.txt")
+	if err := os.WriteFile(keepFile, []byte("keep\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate Python creating __pycache__/*.pyc and nested temp artifacts inside mount_to,
+	// plus a symlink pointing outside the worktree (which must never delete outsideFile).
+	cmdScript := "mkdir -p existing/.trammel-held-out/__pycache__/deep && " +
+		"echo bytecode > existing/.trammel-held-out/__pycache__/test_secret.pyc && " +
+		"echo tmp > existing/.trammel-held-out/__pycache__/deep/x.tmp && " +
+		"ln -s '" + outsideDir + "' existing/.trammel-held-out/ext_link"
+
+	c := &contract.Contract{
+		CanonicalHostDir: hostDir,
+		Gates: contract.Gates{
+			HeldOut: contract.HeldOutGate{
+				HostDir:    hostDir,
+				MountTo:    "existing/.trammel-held-out",
+				Disclosure: contract.DisclosureSummary,
+				Commands: []contract.CommandRule{
+					{
+						ID:  "create-pycache",
+						Cmd: []string{"sh", "-c", cmdScript},
+					},
+				},
+			},
+		},
+	}
+
+	res, err := (&HeldOutGate{}).Run(context.Background(), EvalContext{
+		Contract:    c,
+		WorktreeDir: wtDir,
+		Runner:      runner.NewLocalRunner(),
+	})
+	if err != nil {
+		t.Fatalf("HeldOutGate.Run failed on unmount with nested temp subdir: %v", err)
+	}
+	if res.Status != StatusPass {
+		t.Fatalf("expected PASS, got %+v", res)
+	}
+
+	// mount_to must be completely gone.
+	if _, statErr := os.Lstat(filepath.Join(wtDir, "existing", ".trammel-held-out")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected mount_to to be completely removed, lstat err=%v", statErr)
+	}
+	// Pre-existing sibling file in worktree must remain untouched.
+	if got, err := os.ReadFile(keepFile); err != nil || string(got) != "keep\n" {
+		t.Fatalf("pre-existing worktree file damaged: got=%q err=%v", string(got), err)
+	}
+	// Outside symlink target must remain completely untouched.
+	if got, err := os.ReadFile(outsideFile); err != nil || string(got) != "precious\n" {
+		t.Fatalf("outside symlink target damaged: got=%q err=%v", string(got), err)
+	}
+}

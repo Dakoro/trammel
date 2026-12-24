@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dakoro/trammel/internal/contract"
@@ -26,7 +27,76 @@ const (
 	CanaryMissed   = "MISSED"
 	CanaryMismatch = "MISMATCH"
 	CanaryError    = "ERROR"
+
+	BaselineSkipped = "SKIPPED"
 )
+
+// ProgressEvent describes the completion of one scheduled unit (baseline or a canary).
+type ProgressEvent struct {
+	Completed  int
+	Total      int
+	Name       string
+	Status     string
+	DurationMS int64
+	IsBaseline bool
+}
+
+// Options configures canary execution concurrency, filtering, baseline behavior, and progress reporting.
+type Options struct {
+	Jobs         int
+	Only         []string
+	SkipBaseline bool
+	OnProgress   func(ProgressEvent)
+}
+
+// SelectCanaries filters all by only while preserving contract declaration order.
+// Returns an error if any requested name is not present in all.
+func SelectCanaries(all []contract.Canary, only []string) ([]contract.Canary, error) {
+	if len(only) == 0 {
+		out := make([]contract.Canary, len(all))
+		copy(out, all)
+		return out, nil
+	}
+
+	known := make(map[string]struct{}, len(all))
+	avail := make([]string, 0, len(all))
+	for _, cn := range all {
+		known[cn.Name] = struct{}{}
+		avail = append(avail, cn.Name)
+	}
+
+	wanted := make(map[string]struct{}, len(only))
+	var unknown []string
+	seenUnknown := make(map[string]struct{})
+	for _, raw := range only {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			return nil, fmt.Errorf("empty canary name in --only filter")
+		}
+		if _, ok := known[name]; !ok {
+			if _, dup := seenUnknown[name]; !dup {
+				seenUnknown[name] = struct{}{}
+				unknown = append(unknown, name)
+			}
+			continue
+		}
+		wanted[name] = struct{}{}
+	}
+	if len(unknown) > 0 {
+		if len(avail) == 0 {
+			return nil, fmt.Errorf("unknown canary name(s) in --only: %s (contract defines no canaries)", strings.Join(unknown, ", "))
+		}
+		return nil, fmt.Errorf("unknown canary name(s) in --only: %s (available: %s)", strings.Join(unknown, ", "), strings.Join(avail, ", "))
+	}
+
+	selected := make([]contract.Canary, 0, len(wanted))
+	for _, cn := range all {
+		if _, ok := wanted[cn.Name]; ok {
+			selected = append(selected, cn)
+		}
+	}
+	return selected, nil
+}
 
 // VerifyFunc executes one complete verification run (stage=final, fail-fast)
 // against rawDiff in a fresh worktree.
@@ -60,10 +130,16 @@ type Report struct {
 	Timestamp      string   `json:"timestamp"`
 }
 
-// Run verifies the empty-diff baseline on base_ref first, then replays each
-// configured canary mutation in a fresh worktree and requires an exact match
-// on expect_gate_fail (and expect_rule_id when configured).
+// Run verifies the empty-diff baseline on base_ref and replays each configured
+// canary mutation sequentially (Jobs=1) in isolated worktrees.
 func Run(ctx context.Context, c *contract.Contract, verifyFn VerifyFunc) (Report, error) {
+	return RunWithOptions(ctx, c, verifyFn, Options{Jobs: 1})
+}
+
+// RunWithOptions executes the baseline (unless SkipBaseline is set) and selected
+// canaries using a bounded worker pool of opts.Jobs goroutines, preserving exact
+// contract declaration order in the returned Report.
+func RunWithOptions(ctx context.Context, c *contract.Contract, verifyFn VerifyFunc, opts Options) (Report, error) {
 	rep := Report{
 		SchemaVersion:  contract.SchemaVersion1,
 		Status:         StatusPass,
@@ -71,6 +147,22 @@ func Run(ctx context.Context, c *contract.Contract, verifyFn VerifyFunc) (Report
 		ContractSHA256: c.SHA256,
 		BaseRef:        c.BaseRef,
 		Timestamp:      time.Now().UTC().Format(time.RFC3339),
+	}
+
+	selected, err := SelectCanaries(c.Canaries, opts.Only)
+	if err != nil {
+		rep.Status = StatusError
+		rep.Error = err.Error()
+		return rep, err
+	}
+
+	jobs := opts.Jobs
+	if jobs < 1 {
+		jobs = 1
+	}
+	// Hermeticity safeguard: shared host-path monitoring must never run concurrently.
+	if len(c.Gates.Hermeticity.ForbidHostPaths) > 0 && jobs > 1 {
+		jobs = 1
 	}
 
 	baseSHA, err := gitwt.ResolveRef(ctx, c.CanonicalRepo, c.BaseRef)
@@ -81,112 +173,219 @@ func Run(ctx context.Context, c *contract.Contract, verifyFn VerifyFunc) (Report
 	}
 	rep.BaseSHA = baseSHA
 
-	// 1. Baseline check: empty diff MUST PASS.
-	baselineVerdict, baseErr := verifyFn(ctx, c, nil)
-	rep.BaselineStatus = baselineVerdict.Status
-	if baseErr != nil || baselineVerdict.Status == report.VerdictError {
-		rep.Status = StatusError
-		if baseErr != nil {
-			rep.BaselineError = baseErr.Error()
-			rep.Error = fmt.Sprintf("baseline error: %v", baseErr)
-			return rep, baseErr
-		}
-		rep.BaselineError = baselineVerdict.Error
-		rep.Error = fmt.Sprintf("baseline error: %s", baselineVerdict.Error)
-		return rep, fmt.Errorf("%s", rep.Error)
+	type workItem struct {
+		isBaseline bool
+		canaryIdx  int
+		canary     contract.Canary
 	}
-	if baselineVerdict.Status != report.VerdictPass {
-		rep.Status = StatusFail
-		failedGate, _ := firstFailedGate(baselineVerdict)
-		rep.BaselineError = fmt.Sprintf("baseline empty diff failed on gate %q (expected PASS)", failedGate)
+
+	totalTasks := len(selected)
+	if !opts.SkipBaseline {
+		totalTasks++
+	} else {
+		rep.BaselineStatus = BaselineSkipped
+	}
+
+	if totalTasks == 0 {
 		return rep, nil
 	}
 
-	// 2. Replay each canary mutation in an isolated worktree.
-	for _, cn := range c.Canaries {
-		start := time.Now()
-		res := Result{
-			Name:           cn.Name,
-			ExpectGateFail: cn.ExpectGateFail,
-			ExpectRuleID:   cn.ExpectRuleID,
-		}
-
-		rawDiff, mutErr := BuildMutationDiff(ctx, c.CanonicalRepo, baseSHA, cn.Mutation)
-		if mutErr != nil {
-			res.Status = CanaryError
-			res.ActualVerdict = report.VerdictError
-			res.Message = fmt.Sprintf("build mutation diff: %v", mutErr)
-			res.DurationMS = time.Since(start).Milliseconds()
-			rep.Canaries = append(rep.Canaries, res)
-			rep.Status = StatusError
-			if rep.Error == "" {
-				rep.Error = fmt.Sprintf("canary %q mutation error: %v", cn.Name, mutErr)
-			}
-			continue
-		}
-
-		verdict, vErr := verifyFn(ctx, c, rawDiff)
-		res.DurationMS = time.Since(start).Milliseconds()
-		res.ActualVerdict = verdict.Status
-
-		if vErr != nil || verdict.Status == report.VerdictError {
-			res.Status = CanaryError
-			if vErr != nil {
-				res.Message = vErr.Error()
-			} else {
-				res.Message = verdict.Error
-			}
-			rep.Canaries = append(rep.Canaries, res)
-			rep.Status = StatusError
-			if rep.Error == "" {
-				rep.Error = fmt.Sprintf("canary %q verification error: %s", cn.Name, res.Message)
-			}
-			continue
-		}
-
-		if verdict.Status == report.VerdictPass {
-			res.Status = CanaryMissed
-			res.Message = fmt.Sprintf("canary unexpectedly PASSED (expected FAIL on gate %q)", cn.ExpectGateFail)
-			rep.Canaries = append(rep.Canaries, res)
-			if rep.Status == StatusPass {
-				rep.Status = StatusFail
-			}
-			continue
-		}
-
-		actualGate, ruleIDs := firstFailedGate(verdict)
-		res.ActualGateFail = actualGate
-		res.ActualRuleIDs = ruleIDs
-
-		if actualGate != cn.ExpectGateFail {
-			res.Status = CanaryMismatch
-			res.Message = fmt.Sprintf("failed on gate %q instead of expected %q", actualGate, cn.ExpectGateFail)
-			rep.Canaries = append(rep.Canaries, res)
-			if rep.Status == StatusPass {
-				rep.Status = StatusFail
-			}
-			continue
-		}
-
-		if cn.ExpectRuleID != "" && !containsString(ruleIDs, cn.ExpectRuleID) {
-			res.Status = CanaryMismatch
-			res.Message = fmt.Sprintf("failed on gate %q with rules %v, expected rule_id %q", actualGate, ruleIDs, cn.ExpectRuleID)
-			rep.Canaries = append(rep.Canaries, res)
-			if rep.Status == StatusPass {
-				rep.Status = StatusFail
-			}
-			continue
-		}
-
-		res.Status = CanaryCaught
-		res.Message = fmt.Sprintf("caught by gate %s", actualGate)
-		if cn.ExpectRuleID != "" {
-			res.Message = fmt.Sprintf("caught by gate %s (%s)", actualGate, cn.ExpectRuleID)
-		}
-		rep.Canaries = append(rep.Canaries, res)
+	tasks := make([]workItem, 0, totalTasks)
+	if !opts.SkipBaseline {
+		tasks = append(tasks, workItem{isBaseline: true})
+	}
+	for i, cn := range selected {
+		tasks = append(tasks, workItem{
+			isBaseline: false,
+			canaryIdx:  i,
+			canary:     cn,
+		})
 	}
 
-	return rep, nil
+	var (
+		baseVerdict report.Verdict
+		baseErr     error
+		results     = make([]Result, len(selected))
+
+		progressMu sync.Mutex
+		completed  int
+	)
+
+	emitProgress := func(ev ProgressEvent) {
+		if opts.OnProgress == nil {
+			return
+		}
+		progressMu.Lock()
+		completed++
+		ev.Completed = completed
+		ev.Total = totalTasks
+		opts.OnProgress(ev)
+		progressMu.Unlock()
+	}
+
+	workerCount := jobs
+	if workerCount > totalTasks {
+		workerCount = totalTasks
+	}
+
+	taskCh := make(chan workItem, totalTasks)
+	for _, t := range tasks {
+		taskCh <- t
+	}
+	close(taskCh)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workerCount; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for item := range taskCh {
+				if item.isBaseline {
+					start := time.Now()
+					if ctx.Err() != nil {
+						baseVerdict = report.Verdict{Status: report.VerdictError, Error: ctx.Err().Error()}
+						baseErr = ctx.Err()
+					} else {
+						baseVerdict, baseErr = verifyFn(ctx, c, nil)
+					}
+					status := baseVerdict.Status
+					if baseErr != nil || status == "" {
+						status = report.VerdictError
+					}
+					emitProgress(ProgressEvent{
+						Name:       "baseline",
+						Status:     status,
+						DurationMS: time.Since(start).Milliseconds(),
+						IsBaseline: true,
+					})
+					continue
+				}
+
+				res := executeCanary(ctx, c, baseSHA, item.canary, verifyFn)
+				results[item.canaryIdx] = res
+				emitProgress(ProgressEvent{
+					Name:       item.canary.Name,
+					Status:     res.Status,
+					DurationMS: res.DurationMS,
+					IsBaseline: false,
+				})
+			}
+		}()
+	}
+	wg.Wait()
+
+	// Deterministically aggregate baseline and canaries in declaration order.
+	var retErr error
+	if !opts.SkipBaseline {
+		rep.BaselineStatus = baseVerdict.Status
+		if baseErr != nil || baseVerdict.Status == report.VerdictError {
+			if rep.BaselineStatus == "" {
+				rep.BaselineStatus = report.VerdictError
+			}
+			rep.Status = StatusError
+			if baseErr != nil {
+				rep.BaselineError = baseErr.Error()
+				rep.Error = fmt.Sprintf("baseline error: %v", baseErr)
+				retErr = baseErr
+			} else {
+				rep.BaselineError = baseVerdict.Error
+				rep.Error = fmt.Sprintf("baseline error: %s", baseVerdict.Error)
+				retErr = fmt.Errorf("%s", rep.Error)
+			}
+		} else if baseVerdict.Status != report.VerdictPass {
+			rep.Status = StatusFail
+			failedGate, _ := firstFailedGate(baseVerdict)
+			rep.BaselineError = fmt.Sprintf("baseline empty diff failed on gate %q (expected PASS)", failedGate)
+		}
+	}
+
+	if len(selected) > 0 {
+		rep.Canaries = results
+		for _, res := range results {
+			switch res.Status {
+			case CanaryError:
+				rep.Status = StatusError
+				if rep.Error == "" {
+					rep.Error = fmt.Sprintf("canary %q error: %s", res.Name, res.Message)
+				}
+			case CanaryMissed, CanaryMismatch:
+				if rep.Status == StatusPass {
+					rep.Status = StatusFail
+				}
+			}
+		}
+	}
+
+	return rep, retErr
+}
+
+func executeCanary(ctx context.Context, c *contract.Contract, baseSHA string, cn contract.Canary, verifyFn VerifyFunc) Result {
+	start := time.Now()
+	res := Result{
+		Name:           cn.Name,
+		ExpectGateFail: cn.ExpectGateFail,
+		ExpectRuleID:   cn.ExpectRuleID,
+	}
+
+	if ctx.Err() != nil {
+		res.Status = CanaryError
+		res.ActualVerdict = report.VerdictError
+		res.Message = ctx.Err().Error()
+		res.DurationMS = time.Since(start).Milliseconds()
+		return res
+	}
+
+	rawDiff, mutErr := BuildMutationDiff(ctx, c.CanonicalRepo, baseSHA, cn.Mutation)
+	if mutErr != nil {
+		res.Status = CanaryError
+		res.ActualVerdict = report.VerdictError
+		res.Message = fmt.Sprintf("build mutation diff: %v", mutErr)
+		res.DurationMS = time.Since(start).Milliseconds()
+		return res
+	}
+
+	verdict, vErr := verifyFn(ctx, c, rawDiff)
+	res.DurationMS = time.Since(start).Milliseconds()
+	res.ActualVerdict = verdict.Status
+
+	if vErr != nil || verdict.Status == report.VerdictError {
+		res.Status = CanaryError
+		if vErr != nil {
+			res.Message = vErr.Error()
+		} else {
+			res.Message = verdict.Error
+		}
+		return res
+	}
+
+	if verdict.Status == report.VerdictPass {
+		res.Status = CanaryMissed
+		res.Message = fmt.Sprintf("canary unexpectedly PASSED (expected FAIL on gate %q)", cn.ExpectGateFail)
+		return res
+	}
+
+	actualGate, ruleIDs := firstFailedGate(verdict)
+	res.ActualGateFail = actualGate
+	res.ActualRuleIDs = ruleIDs
+
+	if actualGate != cn.ExpectGateFail {
+		res.Status = CanaryMismatch
+		res.Message = fmt.Sprintf("failed on gate %q instead of expected %q", actualGate, cn.ExpectGateFail)
+		return res
+	}
+
+	if cn.ExpectRuleID != "" && !containsString(ruleIDs, cn.ExpectRuleID) {
+		res.Status = CanaryMismatch
+		res.Message = fmt.Sprintf("failed on gate %q with rules %v, expected rule_id %q", actualGate, ruleIDs, cn.ExpectRuleID)
+		return res
+	}
+
+	res.Status = CanaryCaught
+	res.Message = fmt.Sprintf("caught by gate %s", actualGate)
+	if cn.ExpectRuleID != "" {
+		res.Message = fmt.Sprintf("caught by gate %s (%s)", actualGate, cn.ExpectRuleID)
+	}
+	return res
 }
 
 // BuildMutationDiff constructs a unified git diff for a canary mutation inside

@@ -106,12 +106,12 @@ func mountHeldOutDir(hostDir, worktreeDir, mountTo string) (func() error, error)
 		cleaned = true
 		var firstErr error
 		for i := len(copiedFiles) - 1; i >= 0; i-- {
-			if err := os.Remove(copiedFiles[i]); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			if err := safeRemovePathWithin(canonWT, copiedFiles[i], false); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
 		for i := len(createdDirs) - 1; i >= 0; i-- {
-			if err := os.Remove(createdDirs[i]); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			if err := safeRemovePathWithin(canonWT, createdDirs[i], true); err != nil && firstErr == nil {
 				firstErr = err
 			}
 		}
@@ -201,6 +201,49 @@ func mountHeldOutDir(hostDir, worktreeDir, mountTo string) (func() error, error)
 	}
 
 	return cleanup, nil
+}
+
+func safeRemovePathWithin(canonWT, target string, recursive bool) error {
+	cleanRoot := filepath.Clean(canonWT)
+	cleanTarget := filepath.Clean(target)
+	if cleanTarget == cleanRoot || !contract.IsPathWithin(cleanRoot, cleanTarget) {
+		return fmt.Errorf("refusing to remove path %q outside worktree %q", target, cleanRoot)
+	}
+
+	info, err := os.Lstat(cleanTarget)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+
+	// Never follow a symlink during recursive teardown; remove only the link itself.
+	if info.Mode()&os.ModeSymlink != 0 {
+		if err := os.Remove(cleanTarget); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+
+	resolved, err := contract.CanonicalPath(cleanTarget)
+	if err != nil {
+		return fmt.Errorf("canonicalize unmount path %q: %w", cleanTarget, err)
+	}
+	if resolved == cleanRoot || !contract.IsPathWithin(cleanRoot, resolved) {
+		return fmt.Errorf("refusing to remove canonical path %q outside worktree %q", resolved, cleanRoot)
+	}
+
+	if recursive {
+		if err := os.RemoveAll(cleanTarget); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	if err := os.Remove(cleanTarget); err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	return nil
 }
 
 func copyFile(src, dst string, perm fs.FileMode) error {

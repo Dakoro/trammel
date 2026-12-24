@@ -3,10 +3,12 @@ package gitwt
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -273,5 +275,61 @@ func TestGitErrorsForcedToEnglishLocale(t *testing.T) {
 		if strings.Contains(msg, french) {
 			t.Fatalf("git error message leaked localized French text (%q): %s", french, msg)
 		}
+	}
+}
+
+func TestConcurrentWorktreeCreateAndClose(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	sha, err := ResolveRef(ctx, repo, "HEAD")
+	if err != nil {
+		t.Fatalf("ResolveRef: %v", err)
+	}
+
+	const workers = 8
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			wt, err := CreateWorktree(ctx, repo, sha)
+			if err != nil {
+				errCh <- fmt.Errorf("worker %d CreateWorktree: %w", id, err)
+				return
+			}
+			patch := []byte(fmt.Sprintf(`diff --git a/hello.txt b/hello.txt
+--- a/hello.txt
++++ b/hello.txt
+@@ -1,2 +1,3 @@
+ line1
+ line2
++worker-%d
+`, id))
+			if err := wt.ApplyDiff(ctx, patch); err != nil {
+				_ = wt.Close()
+				errCh <- fmt.Errorf("worker %d ApplyDiff: %w", id, err)
+				return
+			}
+			if err := wt.Close(); err != nil {
+				errCh <- fmt.Errorf("worker %d Close: %w", id, err)
+				return
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Error(err)
+	}
+
+	out, err := exec.Command("git", "-C", repo, "worktree", "list", "--porcelain").CombinedOutput()
+	if err != nil {
+		t.Fatalf("git worktree list: %v\n%s", err, string(out))
+	}
+	if count := strings.Count(string(out), "worktree "); count != 1 {
+		t.Fatalf("expected only 1 worktree remaining after concurrent teardown, got %d:\n%s", count, string(out))
 	}
 }
