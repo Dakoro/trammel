@@ -31,7 +31,7 @@ type DockerConfig struct {
 	Bin             string // Optional override; defaults to TRAMMEL_DOCKER_BIN or "docker".
 	Image           string // Required container image.
 	Network         string // "none" (default) or "host".
-	ReadOnlyRoot    bool   // Mount container rootfs read-only with --tmpfs /tmp:rw,nosuid.
+	ReadOnlyRoot    bool   // Mount container rootfs read-only with --tmpfs /tmp:rw,nosuid,nodev,exec.
 	CPUs            string // Optional --cpus limit.
 	Memory          string // Optional --memory limit.
 	Workdir         string // In-container worktree mount path (default "/work").
@@ -246,7 +246,7 @@ func (r *DockerRunner) buildRunArgs(containerName, absWorkDir string, spec Comma
 		"--network=" + r.network,
 	}
 	if r.readOnlyRoot {
-		args = append(args, "--read-only", "--tmpfs", "/tmp:rw,nosuid")
+		args = append(args, "--read-only", "--tmpfs", "/tmp:rw,nosuid,nodev,exec")
 	}
 	args = append(args,
 		"--cap-drop=ALL",

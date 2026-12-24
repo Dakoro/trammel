@@ -122,12 +122,15 @@ if [ -d "$pth_dir" ]; then
   exit 1
 fi
 
-# 4. Root filesystem is read-only, while /tmp is writable.
+# 4. Root filesystem is read-only, while /tmp is writable AND executable (rw,nosuid,nodev,exec).
 if touch /trammel-ro-root-probe 2>/dev/null; then
   echo "ERROR: rootfs is writable" >&2
   exit 1
 fi
-touch /tmp/trammel-tmp-ok && rm /tmp/trammel-tmp-ok
+printf '#!/bin/sh\necho TMP_EXEC_OK\n' > /tmp/probe.sh
+chmod +x /tmp/probe.sh
+test "$(/tmp/probe.sh)" = "TMP_EXEC_OK"
+rm -f /tmp/probe.sh
 
 # 5. --network=none: only loopback interface (lo) may exist in /sys/class/net.
 for iface in /sys/class/net/*; do

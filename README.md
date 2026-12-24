@@ -144,7 +144,7 @@ Contracts (`schema_version = 1`) accept an optional `[sandbox]` block (omitting 
 driver = "docker"           # "local" (default) | "docker" | "openshell"
 image = "python:3.12-slim"  # required when driver == "docker"
 network = "none"            # "none" (default) | "host" (explicit opt-in)
-read_only_root = true       # default true: --read-only --tmpfs /tmp:rw,nosuid
+read_only_root = true       # default true: --read-only --tmpfs /tmp:rw,nosuid,nodev,exec
 cpus = "2"                  # optional
 memory = "4g"               # optional
 workdir = "/work"           # default "/work"
@@ -156,7 +156,7 @@ extra_ro_mounts = []        # "<host_path>:<container_path>" mounted :ro (must n
 ### Isolation & Fail-Closed Guarantees
 
 - **Zero silent fallback:** requesting `docker` or `openshell` (via `[sandbox].driver` or CLI `--sandbox` on `verify`, `canary`, `compare`, or `promote`) runs an upfront preflight (`<docker_bin> info` or `exec.LookPath`). If the runtime/daemon is missing or misconfigured (e.g., `--sandbox docker` without `[sandbox].image`), `trammel` exits with `exit_code = 2` (JSON `ERROR` under `--format json`).
-- **Hardened container invocation (`DockerRunner`):** resolves binary via `TRAMMEL_DOCKER_BIN` (Docker or Podman compatible), executes with `--rm --name trammel-<runid>-<seq>`, `--network=<network>`, `--read-only --tmpfs /tmp:rw,nosuid` (allows temp scripts/compilers in `/tmp` without setuid bits while keeping rootfs read-only), `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--user <uid>:<gid>`, `-w <workdir>`, `-v <worktree>:<workdir>:rw`, and whitelisted `-e KEY=VAL` variables only. On timeout or `SIGINT`/`SIGTERM`, `trammel` forcefully runs `<bin> kill` and `<bin> rm -f` with an independent 5s context so no orphan container survives.
+- **Hardened container invocation (`DockerRunner`):** resolves binary via `TRAMMEL_DOCKER_BIN` (Docker or Podman compatible), executes with `--rm --name trammel-<runid>-<seq>`, `--network=<network>`, `--read-only --tmpfs /tmp:rw,nosuid,nodev,exec` (allows temp scripts/compilers in `/tmp` without setuid/device nodes while keeping rootfs read-only), `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--user <uid>:<gid>`, `-w <workdir>`, `-v <worktree>:<workdir>:rw`, and whitelisted `-e KEY=VAL` variables only. On timeout or `SIGINT`/`SIGTERM`, `trammel` forcefully runs `<bin> kill` and `<bin> rm -f` with an independent 5s context so no orphan container survives.
 - **Host repo & `held_out` confinement:**
   - The host repository is **never** mounted inside isolated runners.
   - Any `${REPO}` placeholder in `cmd` or `env.set` is **rejected fail-closed (`exit_code = 2`)** in isolated mode; `${WORKTREE}` expands to `sandbox.workdir` (e.g., `/work`).

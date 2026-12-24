@@ -193,7 +193,7 @@ exit 0
 		for _, want := range []string{
 			"[run] [--rm] [--name] [trammel-",
 			"[--network=none]",
-			"[--read-only] [--tmpfs] [/tmp:rw,nosuid]",
+			"[--read-only] [--tmpfs] [/tmp:rw,nosuid,nodev,exec]",
 			"[--cap-drop=ALL]",
 			"[--security-opt=no-new-privileges]",
 			"[--user] " + uidGid,
