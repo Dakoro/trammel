@@ -1,0 +1,719 @@
+package store
+
+import (
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/dakoro/trammel/internal/contract"
+	"github.com/dakoro/trammel/internal/gates"
+	"github.com/dakoro/trammel/internal/report"
+	_ "modernc.org/sqlite"
+)
+
+const (
+	currentSchemaVersion = 1
+	maxCounterexampleLen = 1024
+)
+
+// Store manages the host-side SQLite database for runs, dead-ends, and baseline cache.
+type Store struct {
+	db   *sql.DB
+	path string
+}
+
+// Provenance holds optional caller metadata associated with a verification run.
+type Provenance struct {
+	Model   string
+	Harness string
+	TaskID  string
+	Label   string
+}
+
+// RunRecord corresponds to one row in the `runs` table.
+type RunRecord struct {
+	ID                  string `json:"id"`
+	Timestamp           string `json:"timestamp"`
+	Command             string `json:"command"`
+	ContractName        string `json:"contract_name"`
+	ContractSHA256      string `json:"contract_sha256"`
+	BaseRef             string `json:"base_ref"`
+	BaseSHA             string `json:"base_sha"`
+	DiffSHA256          string `json:"diff_sha256"`
+	Stage               string `json:"stage"`
+	Disclosure          string `json:"disclosure"`
+	Status              string `json:"status"`
+	DurationMS          int64  `json:"duration_ms"`
+	FilesChanged        int    `json:"files_changed"`
+	LinesAdded          int    `json:"lines_added"`
+	LinesDeleted        int    `json:"lines_deleted"`
+	NetLOC              int    `json:"net_loc"`
+	Model               string `json:"model,omitempty"`
+	Harness             string `json:"harness,omitempty"`
+	TaskID              string `json:"task_id,omitempty"`
+	Label               string `json:"label,omitempty"`
+	MetricsJSON         string `json:"metrics_json,omitempty"`
+	VerdictJSON         string `json:"verdict_json"`
+	RedactedVerdictJSON string `json:"redacted_verdict_json"`
+}
+
+// DeadEnd corresponds to one row in the `dead_ends` table.
+// Counterexample is strictly guaranteed to never contain held_out output or commands.
+type DeadEnd struct {
+	ID             int64  `json:"id"`
+	CreatedAt      string `json:"created_at"`
+	ContractName   string `json:"contract_name"`
+	ContractSHA256 string `json:"contract_sha256"`
+	BaseSHA        string `json:"base_sha"`
+	DiffSHA256     string `json:"diff_sha256"`
+	FailedGate     string `json:"failed_gate"`
+	RuleID         string `json:"rule_id,omitempty"`
+	Summary        string `json:"summary"`
+	Counterexample string `json:"counterexample,omitempty"`
+	Model          string `json:"model,omitempty"`
+	Harness        string `json:"harness,omitempty"`
+	TaskID         string `json:"task_id,omitempty"`
+	Occurrences    int    `json:"occurrences"`
+}
+
+// DeadEndFilter narrows dead-end queries.
+type DeadEndFilter struct {
+	ContractSHA string
+	Model       string
+	Harness     string
+	Gate        string
+	TaskID      string
+	Limit       int
+}
+
+// Open opens (or creates) the host SQLite database at dbPath in WAL mode and
+// applies all pending schema migrations.
+func Open(dbPath string) (*Store, error) {
+	if strings.TrimSpace(dbPath) == "" {
+		return nil, fmt.Errorf("database path is required")
+	}
+
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve db path %q: %w", dbPath, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(absPath), 0o755); err != nil {
+		return nil, fmt.Errorf("create db parent dir %q: %w", filepath.Dir(absPath), err)
+	}
+
+	_, statErr := os.Stat(absPath)
+	existed := statErr == nil
+
+	db, err := sql.Open("sqlite", absPath)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite %q: %w", absPath, err)
+	}
+
+	// Single open connection guarantees all queries reuse the configured PRAGMAs
+	// and avoids intra-process SQLITE_BUSY contention.
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	pragmas := []string{
+		"PRAGMA journal_mode=WAL;",
+		"PRAGMA busy_timeout=5000;",
+		"PRAGMA foreign_keys=ON;",
+	}
+	for _, p := range pragmas {
+		if _, err := db.Exec(p); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("apply %s: %w", p, err)
+		}
+	}
+
+	s := &Store{db: db, path: absPath}
+	if err := s.migrate(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate sqlite schema: %w", err)
+	}
+
+	if !existed {
+		// Restrict host DB permissions because runs.verdict_json stores private held_out output.
+		_ = os.Chmod(absPath, 0o600)
+	}
+
+	return s, nil
+}
+
+// Close closes the underlying SQLite database handle.
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+// Path returns the resolved absolute path of the SQLite database file.
+func (s *Store) Path() string {
+	return s.path
+}
+
+// SchemaVersion returns the highest applied migration version.
+func (s *Store) SchemaVersion() (int, error) {
+	var v sql.NullInt64
+	if err := s.db.QueryRow("SELECT MAX(version) FROM schema_migrations").Scan(&v); err != nil {
+		return 0, err
+	}
+	if !v.Valid {
+		return 0, nil
+	}
+	return int(v.Int64), nil
+}
+
+func (s *Store) migrate() error {
+	if _, err := s.db.Exec(`
+CREATE TABLE IF NOT EXISTS schema_migrations (
+	version INTEGER PRIMARY KEY,
+	applied_at TEXT NOT NULL
+);`); err != nil {
+		return fmt.Errorf("create schema_migrations: %w", err)
+	}
+
+	curVersion, err := s.SchemaVersion()
+	if err != nil {
+		return fmt.Errorf("read schema_migrations: %w", err)
+	}
+	if curVersion > currentSchemaVersion {
+		return fmt.Errorf("database schema version %d is newer than supported version %d", curVersion, currentSchemaVersion)
+	}
+	if curVersion == currentSchemaVersion {
+		return nil
+	}
+
+	if curVersion < 1 {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		stmts := []string{
+			`CREATE TABLE IF NOT EXISTS runs (
+				id TEXT PRIMARY KEY,
+				timestamp TEXT NOT NULL,
+				command TEXT NOT NULL,
+				contract_name TEXT NOT NULL,
+				contract_sha256 TEXT NOT NULL,
+				base_ref TEXT NOT NULL,
+				base_sha TEXT NOT NULL,
+				diff_sha256 TEXT NOT NULL,
+				stage TEXT NOT NULL,
+				disclosure TEXT NOT NULL,
+				status TEXT NOT NULL,
+				duration_ms INTEGER NOT NULL,
+				files_changed INTEGER NOT NULL,
+				lines_added INTEGER NOT NULL,
+				lines_deleted INTEGER NOT NULL,
+				net_loc INTEGER NOT NULL,
+				model TEXT NOT NULL DEFAULT '',
+				harness TEXT NOT NULL DEFAULT '',
+				task_id TEXT NOT NULL DEFAULT '',
+				label TEXT NOT NULL DEFAULT '',
+				metrics_json TEXT NOT NULL DEFAULT '',
+				verdict_json TEXT NOT NULL,
+				redacted_verdict_json TEXT NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_runs_contract_sha ON runs(contract_sha256);`,
+			`CREATE INDEX IF NOT EXISTS idx_runs_timestamp ON runs(timestamp DESC);`,
+			`CREATE INDEX IF NOT EXISTS idx_runs_task_id ON runs(task_id);`,
+			`CREATE TABLE IF NOT EXISTS dead_ends (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				created_at TEXT NOT NULL,
+				contract_name TEXT NOT NULL,
+				contract_sha256 TEXT NOT NULL,
+				base_sha TEXT NOT NULL,
+				diff_sha256 TEXT NOT NULL,
+				failed_gate TEXT NOT NULL,
+				rule_id TEXT NOT NULL DEFAULT '',
+				summary TEXT NOT NULL,
+				counterexample TEXT NOT NULL DEFAULT '',
+				model TEXT NOT NULL DEFAULT '',
+				harness TEXT NOT NULL DEFAULT '',
+				task_id TEXT NOT NULL DEFAULT '',
+				occurrences INTEGER NOT NULL DEFAULT 1,
+				UNIQUE(contract_sha256, base_sha, diff_sha256)
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_dead_ends_lookup ON dead_ends(contract_sha256, base_sha, diff_sha256);`,
+			`CREATE INDEX IF NOT EXISTS idx_dead_ends_created_at ON dead_ends(created_at DESC);`,
+			`CREATE TABLE IF NOT EXISTS baseline_cache (
+				contract_sha256 TEXT NOT NULL,
+				base_sha TEXT NOT NULL,
+				status TEXT NOT NULL,
+				duration_ms INTEGER NOT NULL,
+				verified_at TEXT NOT NULL,
+				PRIMARY KEY (contract_sha256, base_sha)
+			);`,
+		}
+		for _, stmt := range stmts {
+			if _, err := tx.Exec(stmt); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("apply migration v1: %w", err)
+			}
+		}
+		if _, err := tx.Exec(
+			"INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+			1, time.Now().UTC().Format(time.RFC3339),
+		); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("record migration v1: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration v1: %w", err)
+		}
+	}
+
+	return nil
+}
+
+// RecordRun inserts a run record into the `runs` table and returns its ID.
+func (s *Store) RecordRun(rec RunRecord) (string, error) {
+	if rec.ID == "" {
+		id, err := newUUIDv4()
+		if err != nil {
+			return "", fmt.Errorf("generate run id: %w", err)
+		}
+		rec.ID = id
+	}
+	if rec.Timestamp == "" {
+		rec.Timestamp = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	_, err := s.db.Exec(`
+INSERT INTO runs (
+	id, timestamp, command, contract_name, contract_sha256,
+	base_ref, base_sha, diff_sha256, stage, disclosure,
+	status, duration_ms, files_changed, lines_added, lines_deleted,
+	net_loc, model, harness, task_id, label,
+	metrics_json, verdict_json, redacted_verdict_json
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.Timestamp, rec.Command, rec.ContractName, rec.ContractSHA256,
+		rec.BaseRef, rec.BaseSHA, rec.DiffSHA256, rec.Stage, rec.Disclosure,
+		rec.Status, rec.DurationMS, rec.FilesChanged, rec.LinesAdded, rec.LinesDeleted,
+		rec.NetLOC, rec.Model, rec.Harness, rec.TaskID, rec.Label,
+		rec.MetricsJSON, rec.VerdictJSON, rec.RedactedVerdictJSON,
+	)
+	if err != nil {
+		return "", fmt.Errorf("insert run: %w", err)
+	}
+	return rec.ID, nil
+}
+
+// GetRun retrieves a single run by its ID.
+func (s *Store) GetRun(id string) (RunRecord, bool, error) {
+	var rec RunRecord
+	err := s.db.QueryRow(`
+SELECT id, timestamp, command, contract_name, contract_sha256,
+       base_ref, base_sha, diff_sha256, stage, disclosure,
+       status, duration_ms, files_changed, lines_added, lines_deleted,
+       net_loc, model, harness, task_id, label,
+       metrics_json, verdict_json, redacted_verdict_json
+FROM runs WHERE id = ?`, id).Scan(
+		&rec.ID, &rec.Timestamp, &rec.Command, &rec.ContractName, &rec.ContractSHA256,
+		&rec.BaseRef, &rec.BaseSHA, &rec.DiffSHA256, &rec.Stage, &rec.Disclosure,
+		&rec.Status, &rec.DurationMS, &rec.FilesChanged, &rec.LinesAdded, &rec.LinesDeleted,
+		&rec.NetLOC, &rec.Model, &rec.Harness, &rec.TaskID, &rec.Label,
+		&rec.MetricsJSON, &rec.VerdictJSON, &rec.RedactedVerdictJSON,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RunRecord{}, false, nil
+	}
+	if err != nil {
+		return RunRecord{}, false, fmt.Errorf("select run %q: %w", id, err)
+	}
+	return rec, true, nil
+}
+
+// RecordVerifyRun persists both the full/redacted verdict in `runs` and, when
+// status == FAIL, upserts the corresponding safe record into `dead_ends`.
+func (s *Store) RecordVerifyRun(fullVerdict, publicVerdict report.Verdict, prov Provenance) (string, error) {
+	fullJSON, err := json.Marshal(fullVerdict)
+	if err != nil {
+		return "", fmt.Errorf("marshal full verdict: %w", err)
+	}
+	redactedJSON, err := json.Marshal(publicVerdict)
+	if err != nil {
+		return "", fmt.Errorf("marshal redacted verdict: %w", err)
+	}
+	metricsJSON := ""
+	if len(fullVerdict.Metrics) > 0 {
+		mb, err := json.Marshal(fullVerdict.Metrics)
+		if err != nil {
+			return "", fmt.Errorf("marshal metrics: %w", err)
+		}
+		metricsJSON = string(mb)
+	}
+
+	rec := RunRecord{
+		Timestamp:           fullVerdict.Timestamp,
+		Command:             "verify",
+		ContractName:        fullVerdict.ContractName,
+		ContractSHA256:      fullVerdict.ContractSHA256,
+		BaseRef:             fullVerdict.BaseRef,
+		BaseSHA:             fullVerdict.BaseSHA,
+		DiffSHA256:          fullVerdict.DiffSHA256,
+		Stage:               fullVerdict.Stage,
+		Disclosure:          publicVerdict.Disclosure,
+		Status:              fullVerdict.Status,
+		DurationMS:          fullVerdict.DurationMS,
+		FilesChanged:        fullVerdict.DiffStats.FilesChanged,
+		LinesAdded:          fullVerdict.DiffStats.LinesAdded,
+		LinesDeleted:        fullVerdict.DiffStats.LinesDeleted,
+		NetLOC:              fullVerdict.DiffStats.NetLOC,
+		Model:               prov.Model,
+		Harness:             prov.Harness,
+		TaskID:              prov.TaskID,
+		Label:               prov.Label,
+		MetricsJSON:         metricsJSON,
+		VerdictJSON:         string(fullJSON),
+		RedactedVerdictJSON: string(redactedJSON),
+	}
+
+	runID, err := s.RecordRun(rec)
+	if err != nil {
+		return "", err
+	}
+
+	if publicVerdict.Status == report.VerdictFail {
+		if de, ok := BuildDeadEndFromVerdict(publicVerdict, prov); ok {
+			if _, err := s.UpsertDeadEnd(de); err != nil {
+				return runID, fmt.Errorf("upsert dead-end: %w", err)
+			}
+		}
+	}
+
+	return runID, nil
+}
+
+// SanitizeDeadEnd enforces defense-in-depth held_out non-leakage on any DeadEnd.
+// For held_out failures, counterexample is always stripped so raw output or
+// commands can never leak via dead-ends list/show/check/export.
+func SanitizeDeadEnd(de DeadEnd) DeadEnd {
+	if de.FailedGate == contract.GateHeldOut {
+		de.Counterexample = ""
+		if strings.TrimSpace(de.Summary) == "" {
+			de.Summary = "held-out verification failed"
+		}
+	}
+	return de
+}
+
+// BuildDeadEndFromVerdict constructs a strictly non-leaking DeadEnd from a
+// disclosure-filtered publicVerdict.
+func BuildDeadEndFromVerdict(publicVerdict report.Verdict, prov Provenance) (DeadEnd, bool) {
+	if publicVerdict.Status != report.VerdictFail {
+		return DeadEnd{}, false
+	}
+
+	var failedGate *gates.Result
+	for i := range publicVerdict.Gates {
+		if publicVerdict.Gates[i].Status == gates.StatusFail {
+			failedGate = &publicVerdict.Gates[i]
+			break
+		}
+	}
+	if failedGate == nil {
+		return DeadEnd{}, false
+	}
+
+	ruleID := ""
+	if len(failedGate.Findings) > 0 {
+		ruleID = failedGate.Findings[0].RuleID
+	}
+
+	summary := strings.TrimSpace(failedGate.Summary)
+	if summary == "" && len(failedGate.Findings) > 0 {
+		summary = strings.TrimSpace(failedGate.Findings[0].Message)
+	}
+	if summary == "" {
+		summary = fmt.Sprintf("gate %s failed", failedGate.Name)
+	}
+
+	counterexample := ""
+	if failedGate.Name == contract.GateHeldOut {
+		// Strict held_out isolation: never record raw stdout/stderr/commands.
+		// Under opaque disclosure, rule_id is also empty and summary is generic.
+		switch publicVerdict.Disclosure {
+		case contract.DisclosureOpaque:
+			ruleID = ""
+			summary = "held-out verification failed"
+		case contract.DisclosureSummary:
+			if summary == "" || !strings.Contains(summary, "held-out") {
+				summary = "held-out verification failed (output redacted under summary disclosure)"
+			}
+		default:
+			// Even under full disclosure, dead_ends stays strictly exempt of held_out leaks.
+			summary = "held-out verification failed"
+		}
+		counterexample = ""
+	} else {
+		counterexample = formatCounterexample(*failedGate)
+	}
+
+	createdAt := publicVerdict.Timestamp
+	if createdAt == "" {
+		createdAt = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	de := DeadEnd{
+		CreatedAt:      createdAt,
+		ContractName:   publicVerdict.ContractName,
+		ContractSHA256: publicVerdict.ContractSHA256,
+		BaseSHA:        publicVerdict.BaseSHA,
+		DiffSHA256:     publicVerdict.DiffSHA256,
+		FailedGate:     failedGate.Name,
+		RuleID:         ruleID,
+		Summary:        summary,
+		Counterexample: counterexample,
+		Model:          prov.Model,
+		Harness:        prov.Harness,
+		TaskID:         prov.TaskID,
+		Occurrences:    1,
+	}
+	return SanitizeDeadEnd(de), true
+}
+
+func formatCounterexample(gr gates.Result) string {
+	var parts []string
+	maxFindings := 5
+	if len(gr.Findings) < maxFindings {
+		maxFindings = len(gr.Findings)
+	}
+	for i := 0; i < maxFindings; i++ {
+		f := gr.Findings[i]
+		loc := ""
+		if f.Path != "" {
+			if f.Line > 0 {
+				loc = fmt.Sprintf(" %s:%d", f.Path, f.Line)
+			} else {
+				loc = fmt.Sprintf(" %s", f.Path)
+			}
+		}
+		parts = append(parts, fmt.Sprintf("(%s)%s: %s", f.RuleID, loc, strings.TrimSpace(f.Message)))
+	}
+	if len(gr.Findings) > maxFindings {
+		parts = append(parts, fmt.Sprintf("(+%d more findings)", len(gr.Findings)-maxFindings))
+	}
+
+	for _, c := range gr.Commands {
+		if c.Status == gates.StatusFail {
+			if out := strings.TrimSpace(c.Stdout); out != "" {
+				parts = append(parts, fmt.Sprintf("stdout[%s]: %s", c.ID, out))
+			}
+			if errOut := strings.TrimSpace(c.Stderr); errOut != "" {
+				parts = append(parts, fmt.Sprintf("stderr[%s]: %s", c.ID, errOut))
+			}
+			break
+		}
+	}
+
+	joined := strings.Join(parts, "\n")
+	if len(joined) > maxCounterexampleLen {
+		joined = joined[:maxCounterexampleLen] + "...(truncated)"
+	}
+	return joined
+}
+
+// UpsertDeadEnd inserts a dead-end or increments `occurrences` if
+// (contract_sha256, base_sha, diff_sha256) already exists.
+func (s *Store) UpsertDeadEnd(de DeadEnd) (int64, error) {
+	de = SanitizeDeadEnd(de)
+	if de.CreatedAt == "" {
+		de.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	_, err := s.db.Exec(`
+INSERT INTO dead_ends (
+	created_at, contract_name, contract_sha256, base_sha, diff_sha256,
+	failed_gate, rule_id, summary, counterexample, model, harness, task_id, occurrences
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+ON CONFLICT(contract_sha256, base_sha, diff_sha256) DO UPDATE SET
+	occurrences = dead_ends.occurrences + 1,
+	created_at = excluded.created_at,
+	failed_gate = excluded.failed_gate,
+	rule_id = excluded.rule_id,
+	summary = excluded.summary,
+	counterexample = excluded.counterexample,
+	model = CASE WHEN excluded.model != '' THEN excluded.model ELSE dead_ends.model END,
+	harness = CASE WHEN excluded.harness != '' THEN excluded.harness ELSE dead_ends.harness END,
+	task_id = CASE WHEN excluded.task_id != '' THEN excluded.task_id ELSE dead_ends.task_id END`,
+		de.CreatedAt, de.ContractName, de.ContractSHA256, de.BaseSHA, de.DiffSHA256,
+		de.FailedGate, de.RuleID, de.Summary, de.Counterexample, de.Model, de.Harness, de.TaskID,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("upsert dead_end: %w", err)
+	}
+
+	var id int64
+	if err := s.db.QueryRow(
+		"SELECT id FROM dead_ends WHERE contract_sha256 = ? AND base_sha = ? AND diff_sha256 = ?",
+		de.ContractSHA256, de.BaseSHA, de.DiffSHA256,
+	).Scan(&id); err != nil {
+		return 0, fmt.Errorf("fetch upserted dead_end id: %w", err)
+	}
+	return id, nil
+}
+
+// ListDeadEnds returns dead-ends matching filter ordered by created_at DESC, id DESC.
+func (s *Store) ListDeadEnds(f DeadEndFilter) ([]DeadEnd, error) {
+	var where []string
+	var args []any
+
+	if f.ContractSHA != "" {
+		where = append(where, "contract_sha256 = ?")
+		args = append(args, f.ContractSHA)
+	}
+	if f.Model != "" {
+		where = append(where, "model = ?")
+		args = append(args, f.Model)
+	}
+	if f.Harness != "" {
+		where = append(where, "harness = ?")
+		args = append(args, f.Harness)
+	}
+	if f.Gate != "" {
+		where = append(where, "failed_gate = ?")
+		args = append(args, f.Gate)
+	}
+	if f.TaskID != "" {
+		where = append(where, "task_id = ?")
+		args = append(args, f.TaskID)
+	}
+
+	query := `
+SELECT id, created_at, contract_name, contract_sha256, base_sha, diff_sha256,
+       failed_gate, rule_id, summary, counterexample, model, harness, task_id, occurrences
+FROM dead_ends`
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += " ORDER BY created_at DESC, id DESC"
+	if f.Limit > 0 {
+		query += " LIMIT ?"
+		args = append(args, f.Limit)
+	}
+
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list dead_ends: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]DeadEnd, 0)
+	for rows.Next() {
+		var de DeadEnd
+		if err := rows.Scan(
+			&de.ID, &de.CreatedAt, &de.ContractName, &de.ContractSHA256, &de.BaseSHA, &de.DiffSHA256,
+			&de.FailedGate, &de.RuleID, &de.Summary, &de.Counterexample, &de.Model, &de.Harness, &de.TaskID, &de.Occurrences,
+		); err != nil {
+			return nil, fmt.Errorf("scan dead_end: %w", err)
+		}
+		out = append(out, SanitizeDeadEnd(de))
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate dead_ends: %w", err)
+	}
+	return out, nil
+}
+
+// GetDeadEnd retrieves a single dead-end by primary key ID.
+func (s *Store) GetDeadEnd(id int64) (DeadEnd, bool, error) {
+	var de DeadEnd
+	err := s.db.QueryRow(`
+SELECT id, created_at, contract_name, contract_sha256, base_sha, diff_sha256,
+       failed_gate, rule_id, summary, counterexample, model, harness, task_id, occurrences
+FROM dead_ends WHERE id = ?`, id).Scan(
+		&de.ID, &de.CreatedAt, &de.ContractName, &de.ContractSHA256, &de.BaseSHA, &de.DiffSHA256,
+		&de.FailedGate, &de.RuleID, &de.Summary, &de.Counterexample, &de.Model, &de.Harness, &de.TaskID, &de.Occurrences,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DeadEnd{}, false, nil
+	}
+	if err != nil {
+		return DeadEnd{}, false, fmt.Errorf("select dead_end #%d: %w", id, err)
+	}
+	return SanitizeDeadEnd(de), true, nil
+}
+
+// FindDeadEnd looks up a dead-end by its unique (contract_sha256, base_sha, diff_sha256) tuple.
+func (s *Store) FindDeadEnd(contractSHA, baseSHA, diffSHA string) (DeadEnd, bool, error) {
+	var de DeadEnd
+	err := s.db.QueryRow(`
+SELECT id, created_at, contract_name, contract_sha256, base_sha, diff_sha256,
+       failed_gate, rule_id, summary, counterexample, model, harness, task_id, occurrences
+FROM dead_ends
+WHERE contract_sha256 = ? AND base_sha = ? AND diff_sha256 = ?`,
+		contractSHA, baseSHA, diffSHA,
+	).Scan(
+		&de.ID, &de.CreatedAt, &de.ContractName, &de.ContractSHA256, &de.BaseSHA, &de.DiffSHA256,
+		&de.FailedGate, &de.RuleID, &de.Summary, &de.Counterexample, &de.Model, &de.Harness, &de.TaskID, &de.Occurrences,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return DeadEnd{}, false, nil
+	}
+	if err != nil {
+		return DeadEnd{}, false, fmt.Errorf("find dead_end: %w", err)
+	}
+	return SanitizeDeadEnd(de), true, nil
+}
+
+// GetBaseline looks up a cached baseline result for (contract_sha256, base_sha).
+func (s *Store) GetBaseline(contractSHA, baseSHA string) (status string, durationMS int64, ok bool, err error) {
+	err = s.db.QueryRow(
+		"SELECT status, duration_ms FROM baseline_cache WHERE contract_sha256 = ? AND base_sha = ?",
+		contractSHA, baseSHA,
+	).Scan(&status, &durationMS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", 0, false, nil
+	}
+	if err != nil {
+		return "", 0, false, fmt.Errorf("select baseline_cache: %w", err)
+	}
+	return status, durationMS, true, nil
+}
+
+// PutBaseline inserts or updates a cached baseline verification result.
+func (s *Store) PutBaseline(contractSHA, baseSHA, status string, durationMS int64) error {
+	_, err := s.db.Exec(`
+INSERT INTO baseline_cache (contract_sha256, base_sha, status, duration_ms, verified_at)
+VALUES (?, ?, ?, ?, ?)
+ON CONFLICT(contract_sha256, base_sha) DO UPDATE SET
+	status = excluded.status,
+	duration_ms = excluded.duration_ms,
+	verified_at = excluded.verified_at`,
+		contractSHA, baseSHA, status, durationMS, time.Now().UTC().Format(time.RFC3339),
+	)
+	if err != nil {
+		return fmt.Errorf("upsert baseline_cache: %w", err)
+	}
+	return nil
+}
+
+func newUUIDv4() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	var out [36]byte
+	hex.Encode(out[0:8], b[0:4])
+	out[8] = '-'
+	hex.Encode(out[9:13], b[4:6])
+	out[13] = '-'
+	hex.Encode(out[14:18], b[6:8])
+	out[18] = '-'
+	hex.Encode(out[19:23], b[8:10])
+	out[23] = '-'
+	hex.Encode(out[24:36], b[10:16])
+	return string(out[:]), nil
+}

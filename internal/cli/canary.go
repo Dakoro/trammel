@@ -14,6 +14,7 @@ import (
 	"github.com/dakoro/trammel/internal/canary"
 	"github.com/dakoro/trammel/internal/contract"
 	"github.com/dakoro/trammel/internal/report"
+	"github.com/dakoro/trammel/internal/store"
 )
 
 type multiCanaryFilter struct {
@@ -66,6 +67,8 @@ func runCanary(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	fs.Var(&onlyFilter, "only", "comma-separated or repeated canary name(s) to run")
 	skipBaseline := fs.Bool("skip-baseline", false, "skip empty-diff baseline check (reported as SKIPPED)")
 	noProgress := fs.Bool("no-progress", false, "disable incremental progress lines on stderr in human mode")
+	dbPath := fs.String("db", "", "host-side SQLite database path for baseline caching")
+	noBaselineCache := fs.Bool("no-baseline-cache", false, "bypass cached baseline and re-execute baseline check")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -104,6 +107,21 @@ func runCanary(ctx context.Context, args []string, stdout, stderr io.Writer) int
 		return emitError(jsonMode, stdout, stderr, err.Error())
 	}
 
+	var baselineCache canary.BaselineCache
+	if *dbPath != "" {
+		if err := validateHostPathOutsideRepo("--db", *dbPath, c.CanonicalRepo); err != nil {
+			return emitError(jsonMode, stdout, stderr, err.Error())
+		}
+		st, err := store.Open(*dbPath)
+		if err != nil {
+			return emitError(jsonMode, stdout, stderr, fmt.Sprintf("open --db: %v", err))
+		}
+		defer func() {
+			_ = st.Close()
+		}()
+		baselineCache = st
+	}
+
 	effectiveJobs := *jobs
 	if len(c.Gates.Hermeticity.ForbidHostPaths) > 0 && effectiveJobs > 1 {
 		effectiveJobs = 1
@@ -134,10 +152,12 @@ func runCanary(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	}
 
 	rep, runErr := canary.RunWithOptions(ctx, c, verifyFn, canary.Options{
-		Jobs:         effectiveJobs,
-		Only:         onlyFilter.values,
-		SkipBaseline: *skipBaseline,
-		OnProgress:   onProgress,
+		Jobs:            effectiveJobs,
+		Only:            onlyFilter.values,
+		SkipBaseline:    *skipBaseline,
+		BaselineCache:   baselineCache,
+		NoBaselineCache: *noBaselineCache,
+		OnProgress:      onProgress,
 	})
 
 	if *format == "json" {

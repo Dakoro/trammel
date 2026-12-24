@@ -29,6 +29,7 @@ type PublicGates struct {
 	Static      StaticGate      `json:"static"`
 	Frozen      []CommandRule   `json:"frozen"`
 	HeldOut     PublicHeldOut   `json:"held_out"`
+	Metrics     MetricsGate     `json:"metrics,omitzero"`
 	Hermeticity HermeticityGate `json:"hermeticity"`
 }
 
@@ -81,6 +82,10 @@ func (c *Contract) Inspect() PublicInspection {
 				Enabled:    c.Gates.HeldOut.IsConfigured(),
 				Disclosure: c.Gates.HeldOut.Disclosure,
 			},
+			Metrics: MetricsGate{
+				AllowBloatReduction: c.Gates.Metrics.AllowBloatReduction,
+				Commands:            append([]MetricCommand(nil), c.Gates.Metrics.Commands...),
+			},
 			Hermeticity: HermeticityGate{
 				ForbidUntracked: c.Gates.Hermeticity.ForbidUntracked,
 				ForbidHostPaths: append([]string(nil), c.Gates.Hermeticity.ForbidHostPaths...),
@@ -124,6 +129,14 @@ func (p PublicInspection) FormatHuman() string {
 	}
 	fmt.Fprintf(&b, "  held_out:        enabled=%t disclosure=%s (details redacted)\n",
 		p.Gates.HeldOut.Enabled, p.Gates.HeldOut.Disclosure)
+	if p.Gates.Metrics.IsConfigured() {
+		fmt.Fprintf(&b, "  metrics:         %d command(s), allow_bloat_reduction=%t\n",
+			len(p.Gates.Metrics.Commands), p.Gates.Metrics.AllowBloatReduction)
+		for _, mc := range p.Gates.Metrics.Commands {
+			fmt.Fprintf(&b, "    - %s (direction=%s, min_gain=%g, max_regression=%g, timeout=%s)\n",
+				mc.ID, mc.Direction, mc.MinGain, mc.MaxRegression, mc.Timeout.Effective())
+		}
+	}
 	fmt.Fprintf(&b, "  hermeticity:     forbid_untracked=%t forbid_host_paths=%d\n",
 		p.Gates.Hermeticity.ForbidUntracked, len(p.Gates.Hermeticity.ForbidHostPaths))
 

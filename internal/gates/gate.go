@@ -41,6 +41,16 @@ type CommandOutcome struct {
 	StderrTruncated bool     `json:"stderr_truncated,omitempty"`
 }
 
+// MetricResult reports the baseline vs candidate measurement for one quantitative metric.
+type MetricResult struct {
+	ID        string  `json:"id"`
+	Baseline  float64 `json:"baseline"`
+	Candidate float64 `json:"candidate"`
+	Delta     float64 `json:"delta"`
+	Direction string  `json:"direction"`
+	Status    Status  `json:"status"`
+}
+
 // Result is the structured output of one Gate execution.
 type Result struct {
 	Name       string           `json:"name"`
@@ -50,6 +60,7 @@ type Result struct {
 	Redacted   bool             `json:"redacted,omitempty"`
 	Findings   []Finding        `json:"findings,omitempty"`
 	Commands   []CommandOutcome `json:"commands,omitempty"`
+	Metrics    []MetricResult   `json:"metrics,omitempty"`
 }
 
 // HostPathState captures existence and mtime of a host path before test execution.
@@ -69,12 +80,14 @@ type HermeticitySnapshot struct {
 
 // EvalContext bundles all inputs required to evaluate a Gate.
 type EvalContext struct {
-	Contract    *contract.Contract
-	WorktreeDir string
-	Diff        *gitwt.Diff
-	Runner      runner.Runner
-	Hermeticity *HermeticitySnapshot
-	KeepGoing   bool
+	Contract            *contract.Contract
+	WorktreeDir         string
+	BaseSHA             string
+	BaselineWorktreeDir string // Optional override used by unit tests; if empty, MetricsGate creates an ephemeral worktree at BaseSHA.
+	Diff                *gitwt.Diff
+	Runner              runner.Runner
+	Hermeticity         *HermeticitySnapshot
+	KeepGoing           bool
 }
 
 // Gate is the narrow interface implemented by all trammel evaluation gates.
@@ -83,24 +96,38 @@ type Gate interface {
 	Run(ctx context.Context, ec EvalContext) (Result, error)
 }
 
-func runCommandRule(ctx context.Context, ec EvalContext, rule contract.CommandRule) (CommandOutcome, *Finding, error) {
+func contractRepoDir(c *contract.Contract) string {
+	if c == nil {
+		return ""
+	}
+	if c.CanonicalRepo != "" {
+		return c.CanonicalRepo
+	}
+	return c.ResolvedRepo
+}
+
+func runCommandInDir(ctx context.Context, ec EvalContext, id string, rawCmd []string, timeout time.Duration, workDir string) (CommandOutcome, *Finding, error) {
 	if ec.Runner == nil {
 		return CommandOutcome{}, nil, fmt.Errorf("runner is nil")
 	}
+	repoDir := contractRepoDir(ec.Contract)
+	expandedCmd := contract.ExpandCommand(rawCmd, repoDir, workDir)
+	expandedEnv := contract.ExpandEnvSet(ec.Contract.Env.Set, repoDir, workDir)
+
 	res, err := ec.Runner.Run(ctx, runner.CommandSpec{
-		Cmd:            rule.Cmd,
-		WorkDir:        ec.WorktreeDir,
-		Timeout:        rule.Timeout.Effective(),
+		Cmd:            expandedCmd,
+		WorkDir:        workDir,
+		Timeout:        timeout,
 		EnvPassthrough: ec.Contract.Env.Passthrough,
-		EnvSet:         ec.Contract.Env.Set,
+		EnvSet:         expandedEnv,
 	})
 	if err != nil {
-		return CommandOutcome{}, nil, fmt.Errorf("command %q execution error: %w", rule.ID, err)
+		return CommandOutcome{}, nil, fmt.Errorf("command %q execution error: %w", id, err)
 	}
 
 	outcome := CommandOutcome{
-		ID:              rule.ID,
-		Cmd:             append([]string(nil), rule.Cmd...),
+		ID:              id,
+		Cmd:             expandedCmd,
 		Status:          StatusPass,
 		ExitCode:        res.ExitCode,
 		TimedOut:        res.TimedOut,
@@ -114,18 +141,22 @@ func runCommandRule(ctx context.Context, ec EvalContext, rule contract.CommandRu
 	if res.TimedOut {
 		outcome.Status = StatusFail
 		f := &Finding{
-			RuleID:  rule.ID,
-			Message: fmt.Sprintf("command %q timed out after %s", rule.ID, rule.Timeout.Effective()),
+			RuleID:  id,
+			Message: fmt.Sprintf("command %q timed out after %s", id, timeout),
 		}
 		return outcome, f, nil
 	}
 	if res.ExitCode != 0 {
 		outcome.Status = StatusFail
 		f := &Finding{
-			RuleID:  rule.ID,
-			Message: fmt.Sprintf("command %q exited with status %d", rule.ID, res.ExitCode),
+			RuleID:  id,
+			Message: fmt.Sprintf("command %q exited with status %d", id, res.ExitCode),
 		}
 		return outcome, f, nil
 	}
 	return outcome, nil, nil
+}
+
+func runCommandRule(ctx context.Context, ec EvalContext, rule contract.CommandRule) (CommandOutcome, *Finding, error) {
+	return runCommandInDir(ctx, ec, rule.ID, rule.Cmd, rule.Timeout.Effective(), ec.WorktreeDir)
 }

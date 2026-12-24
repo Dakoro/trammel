@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -240,6 +241,11 @@ func validateAndFinalize(c *Contract) error {
 		c.HeldOutTreeSHA256 = treeHash
 	}
 
+	// Metrics gate validation.
+	if err := validateMetricsGate(&c.Gates.Metrics); err != nil {
+		return err
+	}
+
 	// Canaries validation.
 	canaryNames := make(map[string]struct{})
 	for i, cn := range c.Canaries {
@@ -265,6 +271,76 @@ func validateAndFinalize(c *Contract) error {
 		return fmt.Errorf("compute contract_sha256: %w", err)
 	}
 	c.SHA256 = digest
+	return nil
+}
+
+func validateMetricsGate(mg *MetricsGate) error {
+	seen := make(map[string]struct{}, len(mg.Commands))
+	for i := range mg.Commands {
+		mc := &mg.Commands[i]
+		if strings.TrimSpace(mc.ID) == "" {
+			return fmt.Errorf("gates.metrics.commands[%d]: id is required", i)
+		}
+		if _, dup := seen[mc.ID]; dup {
+			return fmt.Errorf("gates.metrics.commands: duplicate rule id %q", mc.ID)
+		}
+		seen[mc.ID] = struct{}{}
+
+		if len(mc.Cmd) == 0 || strings.TrimSpace(mc.Cmd[0]) == "" {
+			return fmt.Errorf("gates.metrics.commands[%q]: cmd must have at least one non-empty argument", mc.ID)
+		}
+		if mc.Timeout.Set && mc.Timeout.Duration <= 0 {
+			return fmt.Errorf("gates.metrics.commands[%q]: timeout must be positive (got %s)", mc.ID, mc.Timeout.Duration)
+		}
+		if !mc.Timeout.Set {
+			mc.Timeout.Duration = DefaultCommandTimeout
+		}
+
+		hasJSON := strings.TrimSpace(mc.JSONPath) != ""
+		hasRegex := strings.TrimSpace(mc.ParseRegex) != ""
+		if hasJSON == hasRegex {
+			return fmt.Errorf("gates.metrics.commands[%q]: exactly one of json_path or parse_regex is required", mc.ID)
+		}
+		if hasJSON {
+			if err := validateJSONPath(mc.JSONPath); err != nil {
+				return fmt.Errorf("gates.metrics.commands[%q].json_path: %w", mc.ID, err)
+			}
+		}
+		if hasRegex {
+			compiled, err := regexp.Compile(mc.ParseRegex)
+			if err != nil {
+				return fmt.Errorf("gates.metrics.commands[%q]: invalid RE2 parse_regex %q: %w", mc.ID, mc.ParseRegex, err)
+			}
+			if compiled.NumSubexp() < 1 {
+				return fmt.Errorf("gates.metrics.commands[%q]: parse_regex %q must define at least one capturing group", mc.ID, mc.ParseRegex)
+			}
+			mc.CompiledRegex = compiled
+		}
+
+		if !ValidMetricDirection(mc.Direction) {
+			return fmt.Errorf("gates.metrics.commands[%q]: direction must be %q or %q (got %q)",
+				mc.ID, DirectionHigherIsBetter, DirectionLowerIsBetter, mc.Direction)
+		}
+		if math.IsNaN(mc.MinGain) || math.IsInf(mc.MinGain, 0) || mc.MinGain < 0 {
+			return fmt.Errorf("gates.metrics.commands[%q]: min_gain must be a finite number >= 0 (got %v)", mc.ID, mc.MinGain)
+		}
+		if math.IsNaN(mc.MaxRegression) || math.IsInf(mc.MaxRegression, 0) || mc.MaxRegression < 0 {
+			return fmt.Errorf("gates.metrics.commands[%q]: max_regression must be a finite number >= 0 (got %v)", mc.ID, mc.MaxRegression)
+		}
+	}
+	return nil
+}
+
+func validateJSONPath(p string) error {
+	if strings.TrimSpace(p) != p {
+		return fmt.Errorf("json_path %q must not have leading/trailing whitespace", p)
+	}
+	segs := strings.Split(p, ".")
+	for _, seg := range segs {
+		if seg == "" {
+			return fmt.Errorf("json_path %q contains an empty segment", p)
+		}
+	}
 	return nil
 }
 
@@ -367,9 +443,17 @@ func ValidateSafeRelPath(p string) error {
 	return nil
 }
 
-// CanonicalPath resolves symlinks for an existing path, or for the deepest
-// existing ancestor when the leaf does not yet exist.
+// CanonicalPath resolves symlinks for an existing path, dangling symlinks,
+// or the deepest existing ancestor when the leaf does not yet exist.
 func CanonicalPath(p string) (string, error) {
+	return canonicalPathDepth(p, 0)
+}
+
+func canonicalPathDepth(p string, depth int) (string, error) {
+	const maxSymlinkHops = 40
+	if depth > maxSymlinkHops {
+		return "", fmt.Errorf("too many symbolic links while resolving %q", p)
+	}
 	abs, err := filepath.Abs(p)
 	if err != nil {
 		return "", err
@@ -377,10 +461,24 @@ func CanonicalPath(p string) (string, error) {
 	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
 		return filepath.Clean(resolved), nil
 	}
-	// Walk up to the nearest existing ancestor.
+	// Walk up to the nearest existing ancestor, resolving dangling symlinks along the way.
 	var tail []string
 	cur := abs
 	for {
+		if info, lerr := os.Lstat(cur); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			target, rerr := os.Readlink(cur)
+			if rerr != nil {
+				return "", rerr
+			}
+			if !filepath.IsAbs(target) {
+				target = filepath.Join(filepath.Dir(cur), target)
+			}
+			for i := len(tail) - 1; i >= 0; i-- {
+				target = filepath.Join(target, tail[i])
+			}
+			return canonicalPathDepth(target, depth+1)
+		}
+
 		parent := filepath.Dir(cur)
 		if parent == cur {
 			return filepath.Clean(abs), nil

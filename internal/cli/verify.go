@@ -14,6 +14,7 @@ import (
 	"github.com/dakoro/trammel/internal/gitwt"
 	"github.com/dakoro/trammel/internal/report"
 	"github.com/dakoro/trammel/internal/runner"
+	"github.com/dakoro/trammel/internal/store"
 )
 
 const (
@@ -111,6 +112,7 @@ func ExecuteVerify(ctx context.Context, opts VerifyOptions) (report.Verdict, err
 	ec := gates.EvalContext{
 		Contract:    c,
 		WorktreeDir: wt.Dir,
+		BaseSHA:     baseSHA,
 		Diff:        parsedDiff,
 		Runner:      r,
 		Hermeticity: hermSnap,
@@ -148,6 +150,9 @@ func ExecuteVerify(ctx context.Context, opts VerifyOptions) (report.Verdict, err
 			return v, gateErr
 		}
 		v.Gates = append(v.Gates, gr)
+		if gr.Name == contract.GateMetrics && len(gr.Metrics) > 0 {
+			v.Metrics = append([]gates.MetricResult(nil), gr.Metrics...)
+		}
 		if gr.Status == gates.StatusFail {
 			v.Status = report.VerdictFail
 			if !opts.KeepGoing {
@@ -170,14 +175,31 @@ func ExecuteVerify(ctx context.Context, opts VerifyOptions) (report.Verdict, err
 	return v, nil
 }
 
-func buildFinalPipeline(_ *contract.Contract) []gates.Gate {
-	return []gates.Gate{
+func buildFinalPipeline(c *contract.Contract) []gates.Gate {
+	pipeline := []gates.Gate{
 		&gates.ScopeGate{},
 		&gates.StaticGate{},
 		&gates.FrozenGate{},
 		&gates.HeldOutGate{},
-		&gates.HermeticityGate{},
 	}
+	if c != nil && c.Gates.Metrics.IsConfigured() {
+		pipeline = append(pipeline, &gates.MetricsGate{})
+	}
+	pipeline = append(pipeline, &gates.HermeticityGate{})
+	return pipeline
+}
+
+// validateHostPathOutsideRepo rejects any host-side file path (such as --db or --audit-log)
+// that resolves inside canonicalRepo, including through symlinks.
+func validateHostPathOutsideRepo(flagName, rawPath, canonicalRepo string) error {
+	canonPath, err := contract.CanonicalPath(rawPath)
+	if err != nil {
+		return fmt.Errorf("resolve %s: %w", flagName, err)
+	}
+	if contract.IsPathWithin(canonicalRepo, canonPath) {
+		return fmt.Errorf("security violation: %s (%q) must reside outside repo (%q)", flagName, rawPath, canonicalRepo)
+	}
+	return nil
 }
 
 func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -201,6 +223,11 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	format := fs.String("format", "human", "output format: human|json")
 	keepGoing := fs.Bool("keep-going", false, "continue running subsequent gates after a failure")
 	auditLog := fs.String("audit-log", "", "host-side JSONL audit log path")
+	dbPath := fs.String("db", "", "host-side SQLite database path")
+	model := fs.String("model", "", "provenance: model identifier")
+	harness := fs.String("harness", "", "provenance: agent harness identifier")
+	taskID := fs.String("task-id", "", "provenance: task identifier")
+	label := fs.String("label", "", "provenance: optional run label")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -253,13 +280,23 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	}
 
 	if *auditLog != "" {
-		canonAudit, err := contract.CanonicalPath(*auditLog)
+		if err := validateHostPathOutsideRepo("--audit-log", *auditLog, c.CanonicalRepo); err != nil {
+			return emitError(jsonMode, stdout, stderr, err.Error())
+		}
+	}
+
+	var st *store.Store
+	if *dbPath != "" {
+		if err := validateHostPathOutsideRepo("--db", *dbPath, c.CanonicalRepo); err != nil {
+			return emitError(jsonMode, stdout, stderr, err.Error())
+		}
+		st, err = store.Open(*dbPath)
 		if err != nil {
-			return emitError(jsonMode, stdout, stderr, fmt.Sprintf("resolve --audit-log: %v", err))
+			return emitError(jsonMode, stdout, stderr, fmt.Sprintf("open --db: %v", err))
 		}
-		if contract.IsPathWithin(c.CanonicalRepo, canonAudit) {
-			return emitError(jsonMode, stdout, stderr, fmt.Sprintf("security violation: --audit-log (%q) must reside outside repo (%q)", *auditLog, c.CanonicalRepo))
-		}
+		defer func() {
+			_ = st.Close()
+		}()
 	}
 
 	// Extract raw diff from the selected source.
@@ -299,6 +336,18 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	})
 
 	publicVerdict := report.ApplyDisclosure(fullVerdict, disclosure)
+
+	if st != nil {
+		if _, err := st.RecordVerifyRun(fullVerdict, publicVerdict, store.Provenance{
+			Model:   *model,
+			Harness: *harness,
+			TaskID:  *taskID,
+			Label:   *label,
+		}); err != nil {
+			return emitError(jsonMode, stdout, stderr, fmt.Sprintf("record run in --db: %v", err))
+		}
+	}
+
 	if *format == "json" {
 		data, err := report.FormatJSON(publicVerdict)
 		if err != nil {

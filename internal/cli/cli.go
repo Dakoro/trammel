@@ -85,6 +85,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runVerify(ctx, args[1:], stdin, stdout, stderr)
 	case "canary":
 		return runCanary(ctx, args[1:], stdout, stderr)
+	case "dead-ends":
+		return runDeadEnds(ctx, args[1:], stdin, stdout, stderr)
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "trammel v%s\n", Version)
 		return ExitPass
@@ -105,7 +107,8 @@ Usage:
   trammel init [--out trammel.toml]
   trammel inspect --contract <path> [--repo <dir>] [--base <ref>] [--format human|json]
   trammel verify --contract <path> (--diff <file|-> | --branch <ref> | --worktree <dir>) [options]
-  trammel canary --contract <path> [--repo <dir>] [--base <ref>] [--jobs N] [--only name,...] [--skip-baseline] [--no-progress] [--format human|json]
+  trammel canary --contract <path> [--repo <dir>] [--base <ref>] [--jobs N] [--only name,...] [--skip-baseline] [--no-progress] [--db <host-sqlite>] [--no-baseline-cache] [--format human|json]
+  trammel dead-ends [--db <host-sqlite>] [--format human|json] (list | show <id> | check | export) [options]
 
 Exit codes:
   0  PASS (or all canaries caught)

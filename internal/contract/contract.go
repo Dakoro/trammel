@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -20,7 +21,11 @@ const (
 	GateStatic      = "static"
 	GateFrozen      = "frozen"
 	GateHeldOut     = "held_out"
+	GateMetrics     = "metrics"
 	GateHermeticity = "hermeticity"
+
+	DirectionHigherIsBetter = "higher_is_better"
+	DirectionLowerIsBetter  = "lower_is_better"
 
 	MutationAppendFile  = "append_file"
 	MutationReplaceFile = "replace_file"
@@ -101,6 +106,7 @@ type Gates struct {
 	Static      StaticGate      `toml:"static" json:"static"`
 	Frozen      []CommandRule   `toml:"frozen" json:"frozen"`
 	HeldOut     HeldOutGate     `toml:"held_out" json:"held_out"`
+	Metrics     MetricsGate     `toml:"metrics" json:"metrics,omitzero"`
 	Hermeticity HermeticityGate `toml:"hermeticity" json:"hermeticity"`
 }
 
@@ -135,6 +141,34 @@ func (h HeldOutGate) IsConfigured() bool {
 	return h.HostDir != "" || h.MountTo != "" || len(h.Commands) > 0
 }
 
+type MetricsGate struct {
+	AllowBloatReduction bool            `toml:"allow_bloat_reduction" json:"allow_bloat_reduction"`
+	Commands            []MetricCommand `toml:"commands" json:"commands"`
+}
+
+// IsConfigured reports whether any quantitative metric command is configured.
+func (m MetricsGate) IsConfigured() bool {
+	return len(m.Commands) > 0
+}
+
+// IsZero allows encoding/json with omitzero to omit empty [gates.metrics] blocks,
+// preserving exact v0.1 contract_sha256 compatibility.
+func (m MetricsGate) IsZero() bool {
+	return !m.AllowBloatReduction && len(m.Commands) == 0
+}
+
+type MetricCommand struct {
+	ID            string         `toml:"id" json:"id"`
+	Cmd           []string       `toml:"cmd" json:"cmd"`
+	Timeout       Duration       `toml:"timeout" json:"timeout"`
+	JSONPath      string         `toml:"json_path" json:"json_path,omitempty"`
+	ParseRegex    string         `toml:"parse_regex" json:"parse_regex,omitempty"`
+	Direction     string         `toml:"direction" json:"direction"`
+	MinGain       float64        `toml:"min_gain" json:"min_gain"`
+	MaxRegression float64        `toml:"max_regression" json:"max_regression"`
+	CompiledRegex *regexp.Regexp `toml:"-" json:"-"`
+}
+
 type HermeticityGate struct {
 	ForbidUntracked bool     `toml:"forbid_untracked" json:"forbid_untracked"`
 	ForbidHostPaths []string `toml:"forbid_host_paths" json:"forbid_host_paths"`
@@ -159,12 +193,54 @@ func ValidDisclosure(d string) bool {
 	return d == DisclosureOpaque || d == DisclosureSummary || d == DisclosureFull
 }
 
-// ValidGateName reports whether g is one of the 5 contract gates.
+// ValidGateName reports whether g is one of the recognized contract gates.
 func ValidGateName(g string) bool {
 	switch g {
-	case GateScope, GateStatic, GateFrozen, GateHeldOut, GateHermeticity:
+	case GateScope, GateStatic, GateFrozen, GateHeldOut, GateMetrics, GateHermeticity:
 		return true
 	default:
 		return false
 	}
+}
+
+// ValidMetricDirection reports whether d is a recognized metric optimization direction.
+func ValidMetricDirection(d string) bool {
+	return d == DirectionHigherIsBetter || d == DirectionLowerIsBetter
+}
+
+// ExpandPlaceholders replaces portable ${REPO} and ${WORKTREE} placeholders in s.
+// Expansion happens strictly at execution time so contract_sha256 remains portable.
+func ExpandPlaceholders(s, repoDir, worktreeDir string) string {
+	if !strings.Contains(s, "${") {
+		return s
+	}
+	replacer := strings.NewReplacer(
+		"${REPO}", repoDir,
+		"${WORKTREE}", worktreeDir,
+	)
+	return replacer.Replace(s)
+}
+
+// ExpandCommand returns a copy of cmd with ${REPO} and ${WORKTREE} expanded in each argument.
+func ExpandCommand(cmd []string, repoDir, worktreeDir string) []string {
+	if len(cmd) == 0 {
+		return nil
+	}
+	out := make([]string, len(cmd))
+	for i, arg := range cmd {
+		out[i] = ExpandPlaceholders(arg, repoDir, worktreeDir)
+	}
+	return out
+}
+
+// ExpandEnvSet returns a copy of envSet with ${REPO} and ${WORKTREE} expanded in each value.
+func ExpandEnvSet(envSet map[string]string, repoDir, worktreeDir string) map[string]string {
+	if len(envSet) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(envSet))
+	for k, v := range envSet {
+		out[k] = ExpandPlaceholders(v, repoDir, worktreeDir)
+	}
+	return out
 }

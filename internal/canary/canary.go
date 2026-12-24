@@ -29,7 +29,14 @@ const (
 	CanaryError    = "ERROR"
 
 	BaselineSkipped = "SKIPPED"
+	BaselineCached  = "PASS (cached)"
 )
+
+// BaselineCache persists verified PASS baselines keyed by (contract_sha256, base_sha).
+type BaselineCache interface {
+	GetBaseline(contractSHA, baseSHA string) (status string, durationMS int64, ok bool, err error)
+	PutBaseline(contractSHA, baseSHA, status string, durationMS int64) error
+}
 
 // ProgressEvent describes the completion of one scheduled unit (baseline or a canary).
 type ProgressEvent struct {
@@ -43,10 +50,12 @@ type ProgressEvent struct {
 
 // Options configures canary execution concurrency, filtering, baseline behavior, and progress reporting.
 type Options struct {
-	Jobs         int
-	Only         []string
-	SkipBaseline bool
-	OnProgress   func(ProgressEvent)
+	Jobs            int
+	Only            []string
+	SkipBaseline    bool
+	BaselineCache   BaselineCache
+	NoBaselineCache bool
+	OnProgress      func(ProgressEvent)
 }
 
 // SelectCanaries filters all by only while preserving contract declaration order.
@@ -124,6 +133,7 @@ type Report struct {
 	BaseRef        string   `json:"base_ref"`
 	BaseSHA        string   `json:"base_sha,omitempty"`
 	BaselineStatus string   `json:"baseline_status"`
+	BaselineCached bool     `json:"baseline_cached,omitempty"`
 	BaselineError  string   `json:"baseline_error,omitempty"`
 	Canaries       []Result `json:"canaries"`
 	Error          string   `json:"error,omitempty"`
@@ -180,7 +190,21 @@ func RunWithOptions(ctx context.Context, c *contract.Contract, verifyFn VerifyFu
 	}
 
 	totalTasks := len(selected)
+	baselineHit := false
 	if !opts.SkipBaseline {
+		if opts.BaselineCache != nil && !opts.NoBaselineCache {
+			cachedStatus, _, ok, cacheErr := opts.BaselineCache.GetBaseline(c.SHA256, baseSHA)
+			if cacheErr != nil {
+				rep.Status = StatusError
+				rep.Error = fmt.Sprintf("read baseline cache: %v", cacheErr)
+				return rep, cacheErr
+			}
+			if ok && cachedStatus == report.VerdictPass {
+				baselineHit = true
+				rep.BaselineStatus = BaselineCached
+				rep.BaselineCached = true
+			}
+		}
 		totalTasks++
 	} else {
 		rep.BaselineStatus = BaselineSkipped
@@ -190,21 +214,10 @@ func RunWithOptions(ctx context.Context, c *contract.Contract, verifyFn VerifyFu
 		return rep, nil
 	}
 
-	tasks := make([]workItem, 0, totalTasks)
-	if !opts.SkipBaseline {
-		tasks = append(tasks, workItem{isBaseline: true})
-	}
-	for i, cn := range selected {
-		tasks = append(tasks, workItem{
-			isBaseline: false,
-			canaryIdx:  i,
-			canary:     cn,
-		})
-	}
-
 	var (
 		baseVerdict report.Verdict
 		baseErr     error
+		baseDurMS   int64
 		results     = make([]Result, len(selected))
 
 		progressMu sync.Mutex
@@ -223,60 +236,84 @@ func RunWithOptions(ctx context.Context, c *contract.Contract, verifyFn VerifyFu
 		progressMu.Unlock()
 	}
 
-	workerCount := jobs
-	if workerCount > totalTasks {
-		workerCount = totalTasks
+	tasks := make([]workItem, 0, totalTasks)
+	if !opts.SkipBaseline {
+		if baselineHit {
+			emitProgress(ProgressEvent{
+				Name:       "baseline",
+				Status:     BaselineCached,
+				DurationMS: 0,
+				IsBaseline: true,
+			})
+		} else {
+			tasks = append(tasks, workItem{isBaseline: true})
+		}
+	}
+	for i, cn := range selected {
+		tasks = append(tasks, workItem{
+			isBaseline: false,
+			canaryIdx:  i,
+			canary:     cn,
+		})
 	}
 
-	taskCh := make(chan workItem, totalTasks)
-	for _, t := range tasks {
-		taskCh <- t
-	}
-	close(taskCh)
+	if len(tasks) > 0 {
+		workerCount := jobs
+		if workerCount > len(tasks) {
+			workerCount = len(tasks)
+		}
 
-	var wg sync.WaitGroup
-	for w := 0; w < workerCount; w++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for item := range taskCh {
-				if item.isBaseline {
-					start := time.Now()
-					if ctx.Err() != nil {
-						baseVerdict = report.Verdict{Status: report.VerdictError, Error: ctx.Err().Error()}
-						baseErr = ctx.Err()
-					} else {
-						baseVerdict, baseErr = verifyFn(ctx, c, nil)
+		taskCh := make(chan workItem, len(tasks))
+		for _, t := range tasks {
+			taskCh <- t
+		}
+		close(taskCh)
+
+		var wg sync.WaitGroup
+		for w := 0; w < workerCount; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for item := range taskCh {
+					if item.isBaseline {
+						start := time.Now()
+						if ctx.Err() != nil {
+							baseVerdict = report.Verdict{Status: report.VerdictError, Error: ctx.Err().Error()}
+							baseErr = ctx.Err()
+						} else {
+							baseVerdict, baseErr = verifyFn(ctx, c, nil)
+						}
+						baseDurMS = time.Since(start).Milliseconds()
+						status := baseVerdict.Status
+						if baseErr != nil || status == "" {
+							status = report.VerdictError
+						}
+						emitProgress(ProgressEvent{
+							Name:       "baseline",
+							Status:     status,
+							DurationMS: baseDurMS,
+							IsBaseline: true,
+						})
+						continue
 					}
-					status := baseVerdict.Status
-					if baseErr != nil || status == "" {
-						status = report.VerdictError
-					}
+
+					res := executeCanary(ctx, c, baseSHA, item.canary, verifyFn)
+					results[item.canaryIdx] = res
 					emitProgress(ProgressEvent{
-						Name:       "baseline",
-						Status:     status,
-						DurationMS: time.Since(start).Milliseconds(),
-						IsBaseline: true,
+						Name:       item.canary.Name,
+						Status:     res.Status,
+						DurationMS: res.DurationMS,
+						IsBaseline: false,
 					})
-					continue
 				}
-
-				res := executeCanary(ctx, c, baseSHA, item.canary, verifyFn)
-				results[item.canaryIdx] = res
-				emitProgress(ProgressEvent{
-					Name:       item.canary.Name,
-					Status:     res.Status,
-					DurationMS: res.DurationMS,
-					IsBaseline: false,
-				})
-			}
-		}()
+			}()
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 
 	// Deterministically aggregate baseline and canaries in declaration order.
 	var retErr error
-	if !opts.SkipBaseline {
+	if !opts.SkipBaseline && !baselineHit {
 		rep.BaselineStatus = baseVerdict.Status
 		if baseErr != nil || baseVerdict.Status == report.VerdictError {
 			if rep.BaselineStatus == "" {
@@ -296,6 +333,13 @@ func RunWithOptions(ctx context.Context, c *contract.Contract, verifyFn VerifyFu
 			rep.Status = StatusFail
 			failedGate, _ := firstFailedGate(baseVerdict)
 			rep.BaselineError = fmt.Sprintf("baseline empty diff failed on gate %q (expected PASS)", failedGate)
+		} else if opts.BaselineCache != nil {
+			if cacheErr := opts.BaselineCache.PutBaseline(c.SHA256, baseSHA, report.VerdictPass, baseDurMS); cacheErr != nil {
+				rep.Status = StatusError
+				rep.BaselineError = fmt.Sprintf("write baseline cache: %v", cacheErr)
+				rep.Error = rep.BaselineError
+				retErr = cacheErr
+			}
 		}
 	}
 

@@ -31,20 +31,21 @@ type DiffStats struct {
 
 // Verdict is the top-level structured evaluation report emitted by `trammel verify`.
 type Verdict struct {
-	SchemaVersion  int            `json:"schema_version"`
-	Status         string         `json:"status"`
-	Stage          string         `json:"stage"`
-	ContractName   string         `json:"contract_name"`
-	ContractSHA256 string         `json:"contract_sha256"`
-	BaseRef        string         `json:"base_ref"`
-	BaseSHA        string         `json:"base_sha,omitempty"`
-	DiffSHA256     string         `json:"diff_sha256,omitempty"`
-	DurationMS     int64          `json:"duration_ms"`
-	Disclosure     string         `json:"disclosure"`
-	DiffStats      DiffStats      `json:"diff_stats"`
-	Gates          []gates.Result `json:"gates"`
-	Error          string         `json:"error,omitempty"`
-	Timestamp      string         `json:"timestamp"`
+	SchemaVersion  int                  `json:"schema_version"`
+	Status         string               `json:"status"`
+	Stage          string               `json:"stage"`
+	ContractName   string               `json:"contract_name"`
+	ContractSHA256 string               `json:"contract_sha256"`
+	BaseRef        string               `json:"base_ref"`
+	BaseSHA        string               `json:"base_sha,omitempty"`
+	DiffSHA256     string               `json:"diff_sha256,omitempty"`
+	DurationMS     int64                `json:"duration_ms"`
+	Disclosure     string               `json:"disclosure"`
+	DiffStats      DiffStats            `json:"diff_stats"`
+	Metrics        []gates.MetricResult `json:"metrics,omitempty"`
+	Gates          []gates.Result       `json:"gates"`
+	Error          string               `json:"error,omitempty"`
+	Timestamp      string               `json:"timestamp"`
 }
 
 // DiffSHA256 computes the canonical hex SHA-256 of raw diff bytes.
@@ -88,6 +89,9 @@ func NewVerdict(c *contract.Contract, stage, baseSHA, disclosure string, d *gitw
 func ApplyDisclosure(v Verdict, disclosure string) Verdict {
 	out := v
 	out.Disclosure = disclosure
+	if v.Metrics != nil {
+		out.Metrics = append([]gates.MetricResult(nil), v.Metrics...)
+	}
 	out.Gates = make([]gates.Result, len(v.Gates))
 
 	for i, gr := range v.Gates {
@@ -104,6 +108,9 @@ func cloneGateResultForPublic(gr gates.Result) gates.Result {
 	cp := gr
 	if gr.Findings != nil {
 		cp.Findings = append([]gates.Finding(nil), gr.Findings...)
+	}
+	if gr.Metrics != nil {
+		cp.Metrics = append([]gates.MetricResult(nil), gr.Metrics...)
 	}
 	if gr.Commands != nil {
 		cp.Commands = make([]gates.CommandOutcome, len(gr.Commands))
@@ -211,6 +218,10 @@ func FormatHuman(v Verdict) string {
 				fmt.Fprintf(&b, " — %s", g.Summary)
 			}
 			b.WriteByte('\n')
+			for _, m := range g.Metrics {
+				fmt.Fprintf(&b, "    * %s: baseline=%.6g candidate=%.6g delta=%+.6g (%s) [%s]\n",
+					m.ID, m.Baseline, m.Candidate, m.Delta, m.Direction, m.Status)
+			}
 			for _, f := range g.Findings {
 				loc := ""
 				if f.Path != "" {
