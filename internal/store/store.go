@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -19,14 +20,35 @@ import (
 )
 
 const (
-	currentSchemaVersion = 1
+	currentSchemaVersion = 2
 	maxCounterexampleLen = 1024
+
+	PromotionStatusPromoted = "PROMOTED"
+	PromotionStatusReady    = "READY"
+	PromotionStatusRejected = "REJECTED"
+	PromotionStatusError    = "ERROR"
 )
 
-// Store manages the host-side SQLite database for runs, dead-ends, and baseline cache.
+// Store manages the host-side SQLite database for runs, run_diffs, promotions,
+// dead-ends, and baseline cache.
 type Store struct {
-	db   *sql.DB
-	path string
+	db       *sql.DB
+	path     string
+	readOnly bool
+}
+
+// PromotionRecord corresponds to one row in the `promotions` table.
+type PromotionRecord struct {
+	ID             string `json:"id"`
+	PromotedAt     string `json:"promoted_at"`
+	ContractName   string `json:"contract_name"`
+	ContractSHA256 string `json:"contract_sha256"`
+	BaseSHA        string `json:"base_sha"`
+	NewSHA         string `json:"new_sha"`
+	DiffSHA256     string `json:"diff_sha256"`
+	Mode           string `json:"mode"`
+	RunID          string `json:"run_id"`
+	Status         string `json:"status"`
 }
 
 // Provenance holds optional caller metadata associated with a verification run.
@@ -145,6 +167,63 @@ func Open(dbPath string) (*Store, error) {
 	}
 
 	return s, nil
+}
+
+// OpenReadOnly opens an existing host SQLite database strictly in read-only mode
+// (?mode=ro + PRAGMA query_only = ON). It never creates the file and never runs
+// schema migrations or writes.
+func OpenReadOnly(dbPath string) (*Store, error) {
+	if strings.TrimSpace(dbPath) == "" {
+		return nil, fmt.Errorf("database path is required")
+	}
+
+	absPath, err := filepath.Abs(dbPath)
+	if err != nil {
+		return nil, fmt.Errorf("resolve db path %q: %w", dbPath, err)
+	}
+	info, err := os.Stat(absPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("database file %q does not exist (refusing to create in read-only mode)", absPath)
+		}
+		return nil, fmt.Errorf("stat db %q: %w", absPath, err)
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("database path %q is a directory", absPath)
+	}
+
+	dsn := (&url.URL{
+		Scheme:   "file",
+		Path:     absPath,
+		RawQuery: "mode=ro",
+	}).String()
+
+	db, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite read-only %q: %w", absPath, err)
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+
+	if _, err := db.Exec("PRAGMA query_only = ON;"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("enable PRAGMA query_only: %w", err)
+	}
+	if _, err := db.Exec("PRAGMA busy_timeout = 5000;"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("set busy_timeout: %w", err)
+	}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("ping read-only sqlite %q: %w", absPath, err)
+	}
+
+	return &Store{db: db, path: absPath, readOnly: true}, nil
+}
+
+// ReadOnly reports whether the store was opened in strict read-only mode.
+func (s *Store) ReadOnly() bool {
+	return s != nil && s.readOnly
 }
 
 // Close closes the underlying SQLite database handle.
@@ -269,6 +348,50 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		}
 		if err := tx.Commit(); err != nil {
 			return fmt.Errorf("commit migration v1: %w", err)
+		}
+	}
+
+	if curVersion < 2 {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		stmts := []string{
+			`CREATE TABLE IF NOT EXISTS run_diffs (
+				diff_sha256 TEXT PRIMARY KEY,
+				diff_content BLOB NOT NULL,
+				created_at TEXT NOT NULL
+			);`,
+			`CREATE TABLE IF NOT EXISTS promotions (
+				id TEXT PRIMARY KEY,
+				promoted_at TEXT NOT NULL,
+				contract_name TEXT NOT NULL,
+				contract_sha256 TEXT NOT NULL,
+				base_sha TEXT NOT NULL,
+				new_sha TEXT NOT NULL,
+				diff_sha256 TEXT NOT NULL,
+				mode TEXT NOT NULL,
+				run_id TEXT NOT NULL,
+				status TEXT NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_promotions_contract_sha ON promotions(contract_sha256);`,
+			`CREATE INDEX IF NOT EXISTS idx_promotions_promoted_at ON promotions(promoted_at DESC);`,
+		}
+		for _, stmt := range stmts {
+			if _, err := tx.Exec(stmt); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("apply migration v2: %w", err)
+			}
+		}
+		if _, err := tx.Exec(
+			"INSERT INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+			2, time.Now().UTC().Format(time.RFC3339),
+		); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("record migration v2: %w", err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit migration v2: %w", err)
 		}
 	}
 
@@ -768,6 +891,151 @@ ON CONFLICT(contract_sha256, base_sha) DO UPDATE SET
 		return fmt.Errorf("upsert baseline_cache: %w", err)
 	}
 	return nil
+}
+
+// PutRunDiff stores the raw diff bytes keyed by diff_sha256 using INSERT OR IGNORE
+// so repeated verifications of the same patch are idempotent.
+func (s *Store) PutRunDiff(diffSHA256 string, diffContent []byte) error {
+	if strings.TrimSpace(diffSHA256) == "" {
+		return fmt.Errorf("diff_sha256 is required")
+	}
+	if diffContent == nil {
+		diffContent = []byte{}
+	}
+	_, err := s.db.Exec(
+		"INSERT OR IGNORE INTO run_diffs (diff_sha256, diff_content, created_at) VALUES (?, ?, ?)",
+		diffSHA256, diffContent, time.Now().UTC().Format(time.RFC3339),
+	)
+	if err != nil {
+		return fmt.Errorf("insert run_diff %q: %w", diffSHA256, err)
+	}
+	return nil
+}
+
+// GetRunDiff retrieves raw diff bytes from `run_diffs` by diff_sha256.
+func (s *Store) GetRunDiff(diffSHA256 string) ([]byte, bool, error) {
+	var content []byte
+	err := s.db.QueryRow(
+		"SELECT diff_content FROM run_diffs WHERE diff_sha256 = ?",
+		diffSHA256,
+	).Scan(&content)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("select run_diff %q: %w", diffSHA256, err)
+	}
+	if content == nil {
+		content = []byte{}
+	}
+	return content, true, nil
+}
+
+// RecordPromotion inserts a promotion outcome into `promotions` and returns its ID.
+func (s *Store) RecordPromotion(rec PromotionRecord) (string, error) {
+	if rec.ID == "" {
+		id, err := newUUIDv4()
+		if err != nil {
+			return "", fmt.Errorf("generate promotion id: %w", err)
+		}
+		rec.ID = id
+	}
+	if rec.PromotedAt == "" {
+		rec.PromotedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	_, err := s.db.Exec(`
+INSERT INTO promotions (
+	id, promoted_at, contract_name, contract_sha256,
+	base_sha, new_sha, diff_sha256, mode, run_id, status
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.PromotedAt, rec.ContractName, rec.ContractSHA256,
+		rec.BaseSHA, rec.NewSHA, rec.DiffSHA256, rec.Mode, rec.RunID, rec.Status,
+	)
+	if err != nil {
+		return "", fmt.Errorf("insert promotion: %w", err)
+	}
+	return rec.ID, nil
+}
+
+// ListPromotions returns recorded promotions ordered by promoted_at DESC, rowid DESC.
+func (s *Store) ListPromotions(contractSHA string) ([]PromotionRecord, error) {
+	query := `
+SELECT id, promoted_at, contract_name, contract_sha256,
+       base_sha, new_sha, diff_sha256, mode, run_id, status
+FROM promotions`
+	var args []any
+	if contractSHA != "" {
+		query += " WHERE contract_sha256 = ?"
+		args = append(args, contractSHA)
+	}
+	query += " ORDER BY promoted_at DESC, rowid DESC"
+
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list promotions: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]PromotionRecord, 0)
+	for rows.Next() {
+		var rec PromotionRecord
+		if err := rows.Scan(
+			&rec.ID, &rec.PromotedAt, &rec.ContractName, &rec.ContractSHA256,
+			&rec.BaseSHA, &rec.NewSHA, &rec.DiffSHA256, &rec.Mode, &rec.RunID, &rec.Status,
+		); err != nil {
+			return nil, fmt.Errorf("scan promotion: %w", err)
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate promotions: %w", err)
+	}
+	return out, nil
+}
+
+// FormatDeadEndsMarkdown renders a sanitized markdown brief of dead-ends suitable
+// for prompt injection, CLI export, and MCP responses.
+func FormatDeadEndsMarkdown(items []DeadEnd) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "## Known Dead-Ends (%d)\n\n", len(items))
+	if len(items) == 0 {
+		b.WriteString("No recorded dead-ends.\n")
+		return b.String()
+	}
+	b.WriteString("Avoid repeating these previously rejected approaches:\n\n")
+	for _, de := range items {
+		de = SanitizeDeadEnd(de)
+		var tags []string
+		tags = append(tags, fmt.Sprintf("gate: `%s`", de.FailedGate))
+		if de.RuleID != "" {
+			tags = append(tags, fmt.Sprintf("rule: `%s`", de.RuleID))
+		}
+		diffShort := de.DiffSHA256
+		if len(diffShort) > 12 {
+			diffShort = diffShort[:12]
+		}
+		tags = append(tags, fmt.Sprintf("diff: `%s`", diffShort))
+		tags = append(tags, fmt.Sprintf("seen: %dx", de.Occurrences))
+		if de.Model != "" {
+			tags = append(tags, fmt.Sprintf("model: `%s`", de.Model))
+		}
+		if de.Harness != "" {
+			tags = append(tags, fmt.Sprintf("harness: `%s`", de.Harness))
+		}
+		if de.TaskID != "" {
+			tags = append(tags, fmt.Sprintf("task: `%s`", de.TaskID))
+		}
+		fmt.Fprintf(&b, "- **#%d** (%s) — %s\n", de.ID, strings.Join(tags, ", "), de.Summary)
+		if de.Counterexample != "" && de.FailedGate != contract.GateHeldOut {
+			compact := strings.ReplaceAll(strings.TrimSpace(de.Counterexample), "\n", " | ")
+			if len(compact) > 240 {
+				compact = compact[:240] + "..."
+			}
+			fmt.Fprintf(&b, "  - Counterexample: `%s`\n", strings.ReplaceAll(compact, "`", "'"))
+		}
+	}
+	return b.String()
 }
 
 func newUUIDv4() (string, error) {

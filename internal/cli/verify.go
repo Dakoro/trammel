@@ -24,14 +24,15 @@ const (
 
 // VerifyOptions configures a programmatic or CLI verification run.
 type VerifyOptions struct {
-	Contract   *contract.Contract
-	RawDiff    []byte
-	BaseSHA    string // Optional pinned base commit SHA; resolved from Contract.BaseRef if empty.
-	Stage      string
-	Disclosure string
-	KeepGoing  bool
-	AuditLog   string
-	Runner     runner.Runner
+	Contract        *contract.Contract
+	RawDiff         []byte
+	BaseSHA         string // Optional pinned base commit SHA; resolved from Contract.BaseRef if empty.
+	Stage           string
+	Disclosure      string
+	KeepGoing       bool
+	AuditLog        string
+	SandboxOverride string // Optional CLI --sandbox override (local|docker|openshell).
+	Runner          runner.Runner
 }
 
 // ExecuteVerify runs the full verification pipeline in an ephemeral git worktree
@@ -53,7 +54,16 @@ func ExecuteVerify(ctx context.Context, opts VerifyOptions) (report.Verdict, err
 
 	r := opts.Runner
 	if r == nil {
-		r = runner.NewLocalRunner()
+		var rErr error
+		r, rErr = runner.NewForContract(ctx, c, opts.SandboxOverride)
+		if rErr != nil {
+			v := report.NewVerdict(c, stage, "", disclosure, nil)
+			v.DiffSHA256 = report.DiffSHA256(opts.RawDiff)
+			v.DurationMS = time.Since(start).Milliseconds()
+			v.Status = report.VerdictError
+			v.Error = rErr.Error()
+			return v, rErr
+		}
 	}
 
 	diffHash := report.DiffSHA256(opts.RawDiff)
@@ -228,6 +238,7 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	keepGoing := fs.Bool("keep-going", false, "continue running subsequent gates after a failure")
 	auditLog := fs.String("audit-log", "", "host-side JSONL audit log path")
 	dbPath := fs.String("db", "", "host-side SQLite database path")
+	sandboxFlag := fs.String("sandbox", "", "sandbox runner override: local|docker|openshell")
 	model := fs.String("model", "", "provenance: model identifier")
 	harness := fs.String("harness", "", "provenance: agent harness identifier")
 	taskID := fs.String("task-id", "", "provenance: task identifier")
@@ -260,6 +271,9 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	if *disclosureFlag != "" && !contract.ValidDisclosure(*disclosureFlag) {
 		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--disclosure must be opaque, summary, or full (got %q)", *disclosureFlag))
 	}
+	if *sandboxFlag != "" && !contract.ValidSandboxDriver(*sandboxFlag) {
+		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--sandbox must be local, docker, or openshell (got %q)", *sandboxFlag))
+	}
 
 	inputCount := 0
 	if *diffPath != "" {
@@ -279,6 +293,11 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		RepoOverride:    *repoOverride,
 		BaseRefOverride: *baseOverride,
 	})
+	if err != nil {
+		return emitError(jsonMode, stdout, stderr, err.Error())
+	}
+
+	execRunner, err := runner.NewForContract(ctx, c, *sandboxFlag)
 	if err != nil {
 		return emitError(jsonMode, stdout, stderr, err.Error())
 	}
@@ -331,12 +350,14 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	}
 
 	fullVerdict, execErr := ExecuteVerify(ctx, VerifyOptions{
-		Contract:   c,
-		RawDiff:    rawDiff,
-		Stage:      *stage,
-		Disclosure: disclosure,
-		KeepGoing:  *keepGoing,
-		AuditLog:   *auditLog,
+		Contract:        c,
+		RawDiff:         rawDiff,
+		Stage:           *stage,
+		Disclosure:      disclosure,
+		KeepGoing:       *keepGoing,
+		AuditLog:        *auditLog,
+		SandboxOverride: *sandboxFlag,
+		Runner:          execRunner,
 	})
 
 	publicVerdict := report.ApplyDisclosure(fullVerdict, disclosure)
@@ -349,6 +370,11 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 			Label:   *label,
 		}); err != nil {
 			return emitError(jsonMode, stdout, stderr, fmt.Sprintf("record run in --db: %v", err))
+		}
+		if fullVerdict.DiffSHA256 != "" {
+			if err := st.PutRunDiff(fullVerdict.DiffSHA256, rawDiff); err != nil {
+				return emitError(jsonMode, stdout, stderr, fmt.Sprintf("record run diff in --db: %v", err))
+			}
 		}
 	}
 

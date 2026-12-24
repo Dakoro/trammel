@@ -14,16 +14,19 @@ import (
 
 const (
 	RuleHermeticityUntracked        = "hermeticity.untracked_file"
+	RuleHermeticityIgnoredArtifact  = "hermeticity.ignored_artifact"
 	RuleHermeticityHostPathCreated  = "hermeticity.host_path_created"
 	RuleHermeticityHostPathDeleted  = "hermeticity.host_path_deleted"
 	RuleHermeticityHostPathModified = "hermeticity.host_path_modified"
 )
 
 // CaptureHermeticitySnapshot records the pre-test untracked files (those already
-// added by the candidate diff) and existence/mtime of forbid_host_paths.
+// added by the candidate diff), pre-test ignored artifacts, and existence/mtime
+// of forbid_host_paths.
 func CaptureHermeticitySnapshot(ctx context.Context, worktreeDir string, c *contract.Contract) (*HermeticitySnapshot, error) {
 	snap := &HermeticitySnapshot{
 		PreUntracked: make(map[string]struct{}),
+		PreIgnored:   make(map[string]struct{}),
 	}
 
 	if c.Gates.Hermeticity.ForbidUntracked {
@@ -33,6 +36,16 @@ func CaptureHermeticitySnapshot(ctx context.Context, worktreeDir string, c *cont
 		}
 		for _, f := range files {
 			snap.PreUntracked[f] = struct{}{}
+		}
+	}
+
+	if c.Gates.Hermeticity.ForbidIgnoredArtifacts {
+		ignored, err := gitwt.ListIgnoredArtifacts(ctx, worktreeDir)
+		if err != nil {
+			return nil, fmt.Errorf("snapshot pre-test ignored artifacts: %w", err)
+		}
+		for _, f := range ignored {
+			snap.PreIgnored[f] = struct{}{}
 		}
 	}
 
@@ -73,7 +86,7 @@ func (g *HermeticityGate) Run(ctx context.Context, ec EvalContext) (Result, erro
 	}
 
 	hc := ec.Contract.Gates.Hermeticity
-	if !hc.ForbidUntracked && len(hc.ForbidHostPaths) == 0 {
+	if !hc.ForbidUntracked && !hc.ForbidIgnoredArtifacts && len(hc.ForbidHostPaths) == 0 {
 		res.Status = StatusSkipped
 		res.DurationMS = time.Since(start).Milliseconds()
 		res.Summary = "hermeticity checks not enabled"
@@ -95,6 +108,22 @@ func (g *HermeticityGate) Run(ctx context.Context, ec EvalContext) (Result, erro
 					RuleID:  RuleHermeticityUntracked,
 					Path:    f,
 					Message: fmt.Sprintf("test execution created untracked file %q in worktree", f),
+				})
+			}
+		}
+	}
+
+	if hc.ForbidIgnoredArtifacts {
+		afterIgnored, err := gitwt.ListIgnoredArtifacts(ctx, ec.WorktreeDir)
+		if err != nil {
+			return res, fmt.Errorf("list post-test ignored artifacts: %w", err)
+		}
+		for _, f := range afterIgnored {
+			if _, existedBefore := ec.Hermeticity.PreIgnored[f]; !existedBefore {
+				res.Findings = append(res.Findings, Finding{
+					RuleID:  RuleHermeticityIgnoredArtifact,
+					Path:    f,
+					Message: fmt.Sprintf("test execution created ignored artifact %q in worktree", f),
 				})
 			}
 		}

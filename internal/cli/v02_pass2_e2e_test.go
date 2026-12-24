@@ -417,11 +417,11 @@ func TestBlindDiffAndScoreCLIE2E(t *testing.T) {
 		}
 	}
 
-	// 5. Version check -> trammel v0.2.0
+	// 5. Version check -> trammel v<Version>
 	{
 		var so, se bytes.Buffer
 		c := Run(context.Background(), []string{"version"}, nil, &so, &se)
-		if c != ExitPass || strings.TrimSpace(so.String()) != "trammel v0.2.0" {
+		if c != ExitPass || strings.TrimSpace(so.String()) != "trammel v"+Version {
 			t.Fatalf("unexpected version output: code=%d stdout=%q", c, so.String())
 		}
 	}

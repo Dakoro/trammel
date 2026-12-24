@@ -115,6 +115,183 @@ func ListUntrackedFiles(ctx context.Context, dir string) ([]string, error) {
 	return listUntrackedFiles(ctx, dir)
 }
 
+// ListIgnoredArtifacts returns the sorted list of ignored artifacts reported by
+// `git status --porcelain --ignored=matching -uall -z` in dir.
+func ListIgnoredArtifacts(ctx context.Context, dir string) ([]string, error) {
+	out, err := runGit(ctx, dir, nil, "status", "--porcelain", "--ignored=matching", "-uall", "-z")
+	if err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	parts := bytes.Split(out, []byte{0})
+	var ignored []string
+	for i := 0; i < len(parts); i++ {
+		tok := parts[i]
+		if len(tok) < 4 {
+			continue
+		}
+		// Rename/copy porcelain v1 -z entries emit a second NUL-terminated source path.
+		if tok[0] == 'R' || tok[0] == 'C' || tok[1] == 'R' || tok[1] == 'C' {
+			i++
+			continue
+		}
+		if tok[0] == '!' && tok[1] == '!' && tok[2] == ' ' {
+			ignored = append(ignored, string(tok[3:]))
+		}
+	}
+	sort.Strings(ignored)
+	return ignored, nil
+}
+
+// CheckRepoClean verifies that repoDir has an empty `git status --porcelain`
+// and no in-progress merge, rebase, or cherry-pick state.
+func CheckRepoClean(ctx context.Context, repoDir string) error {
+	gitDirOut, err := runGit(ctx, repoDir, nil, "rev-parse", "--git-dir")
+	if err != nil {
+		return fmt.Errorf("resolve git-dir for %q: %w", repoDir, err)
+	}
+	gitDir := strings.TrimSpace(string(gitDirOut))
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(repoDir, gitDir)
+	}
+	gitDir = filepath.Clean(gitDir)
+
+	inProgressMarkers := []string{
+		"MERGE_HEAD",
+		"rebase-merge",
+		"rebase-apply",
+		"CHERRY_PICK_HEAD",
+	}
+	for _, marker := range inProgressMarkers {
+		if _, err := os.Stat(filepath.Join(gitDir, marker)); err == nil {
+			return fmt.Errorf("repository %q has an in-progress git operation (%s present)", repoDir, marker)
+		} else if !os.IsNotExist(err) {
+			return fmt.Errorf("check git state %q: %w", marker, err)
+		}
+	}
+
+	statusOut, err := runGit(ctx, repoDir, nil, "status", "--porcelain")
+	if err != nil {
+		return fmt.Errorf("check git status in %q: %w", repoDir, err)
+	}
+	if len(bytes.TrimSpace(statusOut)) > 0 {
+		return fmt.Errorf("repository %q is not clean (uncommitted or untracked changes present)", repoDir)
+	}
+	return nil
+}
+
+// CurrentBranch returns the short branch name currently checked out at HEAD.
+// It returns an error when HEAD is detached.
+func CurrentBranch(ctx context.Context, repoDir string) (string, error) {
+	out, err := runGit(ctx, repoDir, nil, "symbolic-ref", "--short", "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("determine current branch in %q (HEAD may be detached): %w", repoDir, err)
+	}
+	branch := strings.TrimSpace(string(out))
+	if branch == "" {
+		return "", fmt.Errorf("empty current branch name in %q", repoDir)
+	}
+	return branch, nil
+}
+
+// IsAncestor reports whether ancestorSHA is an ancestor of descendantSHA.
+func IsAncestor(ctx context.Context, repoDir, ancestorSHA, descendantSHA string) (bool, error) {
+	if !isHexSHA(ancestorSHA) || !isHexSHA(descendantSHA) {
+		return false, fmt.Errorf("invalid commit SHA for ancestry check")
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", repoDir, "merge-base", "--is-ancestor", ancestorSHA, descendantSHA)
+	cmd.Env = gitEnv()
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	if err == nil {
+		return true, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+		return false, nil
+	}
+	msg := strings.TrimSpace(stderr.String())
+	if msg != "" {
+		return false, fmt.Errorf("git merge-base --is-ancestor: %w: %s", err, msg)
+	}
+	return false, fmt.Errorf("git merge-base --is-ancestor: %w", err)
+}
+
+// ExtractDiffBetweenSHAs computes the exact binary-aware diff between two pinned commit SHAs.
+func ExtractDiffBetweenSHAs(ctx context.Context, repoDir, baseSHA, targetSHA string) ([]byte, error) {
+	if !isHexSHA(baseSHA) || !isHexSHA(targetSHA) {
+		return nil, fmt.Errorf("invalid commit SHA for diff extraction")
+	}
+	out, err := runGit(ctx, repoDir, nil, "diff", "--binary", "--full-index", baseSHA, targetSHA)
+	if err != nil {
+		return nil, fmt.Errorf("extract diff %s..%s: %w", baseSHA, targetSHA, err)
+	}
+	return out, nil
+}
+
+// ApplyDiffToRepo checks and applies rawDiff to repoDir (to the working tree,
+// or to both index and working tree when index is true).
+func ApplyDiffToRepo(ctx context.Context, repoDir string, rawDiff []byte, index bool) error {
+	if len(bytes.TrimSpace(rawDiff)) == 0 {
+		return nil
+	}
+	checkArgs := []string{"apply", "--check", "--whitespace=nowarn"}
+	applyArgs := []string{"apply", "--whitespace=nowarn"}
+	if index {
+		checkArgs = []string{"apply", "--check", "--index", "--whitespace=nowarn"}
+		applyArgs = []string{"apply", "--index", "--whitespace=nowarn"}
+	}
+	if _, err := runGit(ctx, repoDir, rawDiff, checkArgs...); err != nil {
+		return fmt.Errorf("diff check failed in target repo: %w", err)
+	}
+	if _, err := runGit(ctx, repoDir, rawDiff, applyArgs...); err != nil {
+		return fmt.Errorf("diff apply failed in target repo: %w", err)
+	}
+	return nil
+}
+
+// CommitRepo creates a commit in repoDir with the exact commit message provided
+// via stdin and returns the resulting HEAD commit SHA.
+func CommitRepo(ctx context.Context, repoDir, message string) (string, error) {
+	if _, err := runGit(ctx, repoDir, []byte(message), "commit", "-F", "-"); err != nil {
+		return "", fmt.Errorf("git commit failed: %w", err)
+	}
+	newSHA, err := ResolveRef(ctx, repoDir, "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("resolve HEAD after commit: %w", err)
+	}
+	return newSHA, nil
+}
+
+// ResetHard resets repoDir's index and working tree to sha.
+func ResetHard(ctx context.Context, repoDir, sha string) error {
+	if !isHexSHA(sha) {
+		return fmt.Errorf("invalid commit SHA %q for reset --hard", sha)
+	}
+	if _, err := runGit(ctx, repoDir, nil, "reset", "--hard", sha); err != nil {
+		return fmt.Errorf("git reset --hard %s failed: %w", sha, err)
+	}
+	return nil
+}
+
+// FastForwardMerge fast-forward merges targetSHA onto HEAD and returns the new HEAD SHA.
+func FastForwardMerge(ctx context.Context, repoDir, targetSHA string) (string, error) {
+	if !isHexSHA(targetSHA) {
+		return "", fmt.Errorf("invalid commit SHA %q for ff-merge", targetSHA)
+	}
+	if _, err := runGit(ctx, repoDir, nil, "merge", "--ff-only", targetSHA); err != nil {
+		return "", fmt.Errorf("git merge --ff-only %s failed: %w", targetSHA, err)
+	}
+	newSHA, err := ResolveRef(ctx, repoDir, "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("resolve HEAD after ff-merge: %w", err)
+	}
+	return newSHA, nil
+}
+
 // Close forcefully removes the temporary worktree and prunes git worktree metadata.
 // It uses an independent cleanup context so teardown succeeds even on SIGINT/SIGTERM.
 func (w *Worktree) Close() error {

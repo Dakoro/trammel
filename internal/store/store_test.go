@@ -1,10 +1,12 @@
 package store
 
 import (
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dakoro/trammel/internal/contract"
 	"github.com/dakoro/trammel/internal/gates"
@@ -23,8 +25,8 @@ func TestOpenWALMigrationsAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion: %v", err)
 	}
-	if ver != 1 {
-		t.Fatalf("expected schema version 1, got %d", ver)
+	if ver != 2 {
+		t.Fatalf("expected schema version 2, got %d", ver)
 	}
 
 	var mode string
@@ -243,5 +245,197 @@ func TestDeadEndNeverLeaksHeldOut(t *testing.T) {
 		if disc == contract.DisclosureSummary && de.RuleID != "secret-suite-id" {
 			t.Errorf("disclosure=summary: expected rule_id=secret-suite-id, got %q", de.RuleID)
 		}
+	}
+}
+
+func TestMigrateV1ToV2PreservesDataAndAddsTables(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy-v1.db")
+
+	// Manually construct a genuine v1 database without v2 tables.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	v1Schema := []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`,
+		`CREATE TABLE runs (
+			id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, command TEXT NOT NULL,
+			contract_name TEXT NOT NULL, contract_sha256 TEXT NOT NULL,
+			base_ref TEXT NOT NULL, base_sha TEXT NOT NULL, diff_sha256 TEXT NOT NULL,
+			stage TEXT NOT NULL, disclosure TEXT NOT NULL, status TEXT NOT NULL,
+			duration_ms INTEGER NOT NULL, files_changed INTEGER NOT NULL,
+			lines_added INTEGER NOT NULL, lines_deleted INTEGER NOT NULL, net_loc INTEGER NOT NULL,
+			model TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT '',
+			task_id TEXT NOT NULL DEFAULT '', label TEXT NOT NULL DEFAULT '',
+			metrics_json TEXT NOT NULL DEFAULT '', verdict_json TEXT NOT NULL,
+			redacted_verdict_json TEXT NOT NULL
+		);`,
+		`CREATE TABLE dead_ends (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL,
+			contract_name TEXT NOT NULL, contract_sha256 TEXT NOT NULL,
+			base_sha TEXT NOT NULL, diff_sha256 TEXT NOT NULL,
+			failed_gate TEXT NOT NULL, rule_id TEXT NOT NULL DEFAULT '',
+			summary TEXT NOT NULL, counterexample TEXT NOT NULL DEFAULT '',
+			model TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT '',
+			task_id TEXT NOT NULL DEFAULT '', occurrences INTEGER NOT NULL DEFAULT 1,
+			UNIQUE(contract_sha256, base_sha, diff_sha256)
+		);`,
+		`CREATE TABLE baseline_cache (
+			contract_sha256 TEXT NOT NULL, base_sha TEXT NOT NULL,
+			status TEXT NOT NULL, duration_ms INTEGER NOT NULL, verified_at TEXT NOT NULL,
+			PRIMARY KEY (contract_sha256, base_sha)
+		);`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-12-23T00:00:00Z');`,
+		`INSERT INTO runs (
+			id, timestamp, command, contract_name, contract_sha256, base_ref, base_sha,
+			diff_sha256, stage, disclosure, status, duration_ms, files_changed,
+			lines_added, lines_deleted, net_loc, verdict_json, redacted_verdict_json
+		) VALUES (
+			'legacy-run-1', '2026-12-23T00:00:00Z', 'verify', 'demo', 'csha-v1', 'main', 'bsha-v1',
+			'dsha-v1', 'final', 'summary', 'PASS', 10, 1, 2, 1, 1, '{}', '{}'
+		);`,
+	}
+	for _, stmt := range v1Schema {
+		if _, err := rawDB.Exec(stmt); err != nil {
+			t.Fatalf("exec v1 stmt: %v", err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open with v2 store: should upgrade cleanly while preserving legacy-run-1.
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open v1 db: %v", err)
+	}
+	defer st.Close()
+
+	ver, err := st.SchemaVersion()
+	if err != nil || ver != 2 {
+		t.Fatalf("expected upgraded schema version 2, got ver=%d err=%v", ver, err)
+	}
+	rec, found, err := st.GetRun("legacy-run-1")
+	if err != nil || !found || rec.ContractSHA256 != "csha-v1" {
+		t.Fatalf("expected legacy-run-1 preserved, got found=%t rec=%+v err=%v", found, rec, err)
+	}
+
+	// Verify run_diffs and promotions work on the upgraded DB.
+	diffBytes := []byte("diff --git a/a.txt b/a.txt\n")
+	if err := st.PutRunDiff("dsha-v2", diffBytes); err != nil {
+		t.Fatalf("PutRunDiff: %v", err)
+	}
+	// Idempotent INSERT OR IGNORE must not fail or overwrite.
+	if err := st.PutRunDiff("dsha-v2", []byte("different")); err != nil {
+		t.Fatalf("PutRunDiff duplicate: %v", err)
+	}
+	gotDiff, ok, err := st.GetRunDiff("dsha-v2")
+	if err != nil || !ok || string(gotDiff) != string(diffBytes) {
+		t.Fatalf("GetRunDiff: ok=%t got=%q err=%v", ok, string(gotDiff), err)
+	}
+
+	// Empty diff must also be stored as non-null BLOB.
+	if err := st.PutRunDiff("dsha-empty", nil); err != nil {
+		t.Fatalf("PutRunDiff empty: %v", err)
+	}
+	gotEmpty, ok, err := st.GetRunDiff("dsha-empty")
+	if err != nil || !ok || len(gotEmpty) != 0 {
+		t.Fatalf("GetRunDiff empty: ok=%t len=%d err=%v", ok, len(gotEmpty), err)
+	}
+
+	promoID, err := st.RecordPromotion(PromotionRecord{
+		ContractName:   "demo",
+		ContractSHA256: "csha-v1",
+		BaseSHA:        "bsha-v1",
+		NewSHA:         "nsha-v1",
+		DiffSHA256:     "dsha-v2",
+		Mode:           "commit",
+		RunID:          "legacy-run-1",
+		Status:         PromotionStatusPromoted,
+	})
+	if err != nil || promoID == "" {
+		t.Fatalf("RecordPromotion: id=%q err=%v", promoID, err)
+	}
+	promos, err := st.ListPromotions("csha-v1")
+	if err != nil || len(promos) != 1 || promos[0].ID != promoID || promos[0].NewSHA != "nsha-v1" {
+		t.Fatalf("ListPromotions: %+v err=%v", promos, err)
+	}
+}
+
+func TestOpenReadOnlyEnforcesExistenceAndNoWrites(t *testing.T) {
+	dir := t.TempDir()
+	missingPath := filepath.Join(dir, "does-not-exist.db")
+
+	if _, err := OpenReadOnly(missingPath); err == nil {
+		t.Fatalf("expected OpenReadOnly on missing file to fail")
+	}
+	if _, err := os.Stat(missingPath); !os.IsNotExist(err) {
+		t.Fatalf("OpenReadOnly must never create DB file, stat err=%v", err)
+	}
+
+	// Create a valid DB, seed data, close it, and make it 0400 read-only on disk.
+	dbPath := filepath.Join(dir, "space path", "host.db")
+	rw, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open RW: %v", err)
+	}
+	if err := rw.PutRunDiff("dsha-ro", []byte("patch-data")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dbPath, 0o400); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dbPath, 0o600) })
+
+	beforeStat, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(15 * time.Millisecond)
+
+	ro, err := OpenReadOnly(dbPath)
+	if err != nil {
+		t.Fatalf("OpenReadOnly: %v", err)
+	}
+	defer ro.Close()
+
+	if !ro.ReadOnly() {
+		t.Fatalf("expected ReadOnly() == true")
+	}
+	got, ok, err := ro.GetRunDiff("dsha-ro")
+	if err != nil || !ok || string(got) != "patch-data" {
+		t.Fatalf("read from RO store failed: ok=%t got=%q err=%v", ok, string(got), err)
+	}
+
+	// Every write operation must be rejected.
+	if err := ro.PutRunDiff("dsha-write", []byte("x")); err == nil {
+		t.Fatalf("expected PutRunDiff to fail on read-only store")
+	}
+	if _, err := ro.UpsertDeadEnd(DeadEnd{
+		ContractName:   "c",
+		ContractSHA256: "c1",
+		BaseSHA:        "b1",
+		DiffSHA256:     "d1",
+		FailedGate:     contract.GateScope,
+		Summary:        "s",
+	}); err == nil {
+		t.Fatalf("expected UpsertDeadEnd to fail on read-only store")
+	}
+	if _, err := ro.RecordPromotion(PromotionRecord{
+		ContractName: "c", ContractSHA256: "c1", BaseSHA: "b1", DiffSHA256: "d1", Mode: "commit", Status: PromotionStatusPromoted,
+	}); err == nil {
+		t.Fatalf("expected RecordPromotion to fail on read-only store")
+	}
+
+	afterStat, err := os.Stat(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !afterStat.ModTime().Equal(beforeStat.ModTime()) || afterStat.Size() != beforeStat.Size() {
+		t.Fatalf("read-only DB file changed: before=(%v,%d) after=(%v,%d)",
+			beforeStat.ModTime(), beforeStat.Size(), afterStat.ModTime(), afterStat.Size())
 	}
 }

@@ -483,7 +483,7 @@ func runDeadEndsExport(args []string, parentDB, parentFormat string, jsonMode bo
 		return ExitPass
 	}
 
-	fmt.Fprint(stdout, formatDeadEndsMarkdown(items))
+	fmt.Fprint(stdout, store.FormatDeadEndsMarkdown(items))
 	return ExitPass
 }
 
@@ -538,44 +538,6 @@ func formatDeadEndDetail(de store.DeadEnd) string {
 		fmt.Fprintf(&b, "Counterexample:\n")
 		for _, line := range strings.Split(de.Counterexample, "\n") {
 			fmt.Fprintf(&b, "  %s\n", line)
-		}
-	}
-	return b.String()
-}
-
-func formatDeadEndsMarkdown(items []store.DeadEnd) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "## Known Dead-Ends (%d)\n\n", len(items))
-	if len(items) == 0 {
-		b.WriteString("No recorded dead-ends.\n")
-		return b.String()
-	}
-	b.WriteString("Avoid repeating these previously rejected approaches:\n\n")
-	for _, de := range items {
-		de = store.SanitizeDeadEnd(de)
-		var tags []string
-		tags = append(tags, fmt.Sprintf("gate: `%s`", de.FailedGate))
-		if de.RuleID != "" {
-			tags = append(tags, fmt.Sprintf("rule: `%s`", de.RuleID))
-		}
-		tags = append(tags, fmt.Sprintf("diff: `%s`", shortHash(de.DiffSHA256)))
-		tags = append(tags, fmt.Sprintf("seen: %dx", de.Occurrences))
-		if de.Model != "" {
-			tags = append(tags, fmt.Sprintf("model: `%s`", de.Model))
-		}
-		if de.Harness != "" {
-			tags = append(tags, fmt.Sprintf("harness: `%s`", de.Harness))
-		}
-		if de.TaskID != "" {
-			tags = append(tags, fmt.Sprintf("task: `%s`", de.TaskID))
-		}
-		fmt.Fprintf(&b, "- **#%d** (%s) — %s\n", de.ID, strings.Join(tags, ", "), de.Summary)
-		if de.Counterexample != "" && de.FailedGate != contract.GateHeldOut {
-			compact := strings.ReplaceAll(strings.TrimSpace(de.Counterexample), "\n", " | ")
-			if len(compact) > 240 {
-				compact = compact[:240] + "..."
-			}
-			fmt.Fprintf(&b, "  - Counterexample: `%s`\n", strings.ReplaceAll(compact, "`", "'"))
 		}
 	}
 	return b.String()

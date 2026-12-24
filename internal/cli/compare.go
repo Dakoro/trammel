@@ -13,6 +13,7 @@ import (
 	"github.com/dakoro/trammel/internal/contract"
 	"github.com/dakoro/trammel/internal/gitwt"
 	"github.com/dakoro/trammel/internal/report"
+	"github.com/dakoro/trammel/internal/runner"
 	"github.com/dakoro/trammel/internal/store"
 )
 
@@ -43,7 +44,7 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		fs.SetOutput(stderr)
 	}
 
-	contractPath := fs.String("contract", "", "path to trammel.toml (execute mode)")
+	contractPath := fs.String("contract", "", "path to trammel.toml (execute mode, or alternative to --contract-sha in --from-db mode)")
 	dbPath := fs.String("db", "", "host-side SQLite database path")
 	taskID := fs.String("task-id", "", "task identifier")
 	var candidates multiCandidateFlag
@@ -51,6 +52,7 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	repoOverride := fs.String("repo", "", "override repo path from contract")
 	baseOverride := fs.String("base", "", "override base_ref from contract")
 	disclosureFlag := fs.String("disclosure", "", "held-out disclosure level: opaque|summary|full")
+	sandboxFlag := fs.String("sandbox", "", "sandbox runner override: local|docker|openshell")
 	jobs := fs.Int("jobs", defaultCanaryJobs(), "maximum number of concurrent candidate workers")
 	format := fs.String("format", "human", "output format: human|json")
 
@@ -76,12 +78,15 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	if *format != "human" && *format != "json" {
 		return emitError(false, stdout, stderr, fmt.Sprintf("--format must be human or json (got %q)", *format))
 	}
+	if *sandboxFlag != "" && !contract.ValidSandboxDriver(*sandboxFlag) {
+		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--sandbox must be local, docker, or openshell (got %q)", *sandboxFlag))
+	}
 	if *dbPath == "" {
 		return emitError(jsonMode, stdout, stderr, "--db is required")
 	}
 
 	if *fromDB {
-		return runCompareFromDB(*dbPath, *contractSHA, *baseSHAFilter, *taskID, *format, jsonMode, len(candidates.specs), stdout, stderr)
+		return runCompareFromDB(*dbPath, *contractPath, *repoOverride, *baseOverride, *contractSHA, *baseSHAFilter, *taskID, *format, jsonMode, len(candidates.specs), stdout, stderr)
 	}
 
 	// Execute mode validation.
@@ -107,6 +112,11 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	}
 
 	if err := validateHostPathOutsideRepo("--db", *dbPath, c.CanonicalRepo); err != nil {
+		return emitError(jsonMode, stdout, stderr, err.Error())
+	}
+
+	execRunner, err := runner.NewForContract(ctx, c, *sandboxFlag)
+	if err != nil {
 		return emitError(jsonMode, stdout, stderr, err.Error())
 	}
 
@@ -177,12 +187,14 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 			defer wg.Done()
 			for idx := range idxCh {
 				fullV, execErr := ExecuteVerify(ctx, VerifyOptions{
-					Contract:   c,
-					RawDiff:    rawDiffs[idx],
-					BaseSHA:    baseSHA,
-					Stage:      StageFinal,
-					Disclosure: disclosure,
-					KeepGoing:  false,
+					Contract:        c,
+					RawDiff:         rawDiffs[idx],
+					BaseSHA:         baseSHA,
+					Stage:           StageFinal,
+					Disclosure:      disclosure,
+					KeepGoing:       false,
+					SandboxOverride: *sandboxFlag,
+					Runner:          execRunner,
 				})
 				pubV := report.ApplyDisclosure(fullV, disclosure)
 				outcomes[idx] = candOutcome{
@@ -208,6 +220,11 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		if err != nil {
 			return emitError(jsonMode, stdout, stderr, fmt.Sprintf("record candidate %q in --db: %v", cand.Label, err))
 		}
+		if outcomes[i].fullVerdict.DiffSHA256 != "" {
+			if err := st.PutRunDiff(outcomes[i].fullVerdict.DiffSHA256, rawDiffs[i]); err != nil {
+				return emitError(jsonMode, stdout, stderr, fmt.Sprintf("record candidate %q diff in --db: %v", cand.Label, err))
+			}
+		}
 		entries[i] = compare.EntryFromPublicVerdict(runID, prov, outcomes[i].publicVerdict)
 	}
 
@@ -225,12 +242,33 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	return emitCompareReport(rep, *format, stdout, stderr)
 }
 
-func runCompareFromDB(dbPath, contractSHA, baseSHA, taskID, format string, jsonMode bool, candCount int, stdout, stderr io.Writer) int {
+func runCompareFromDB(dbPath, contractPath, repoOverride, baseOverride, contractSHA, baseSHA, taskID, format string, jsonMode bool, candCount int, stdout, stderr io.Writer) int {
 	if candCount > 0 {
 		return emitError(jsonMode, stdout, stderr, "--candidate cannot be used together with --from-db")
 	}
-	if contractSHA == "" {
-		return emitError(jsonMode, stdout, stderr, "--contract-sha is required with --from-db")
+	if contractPath != "" && contractSHA != "" {
+		return emitError(jsonMode, stdout, stderr, "--contract and --contract-sha are mutually exclusive with --from-db")
+	}
+	if contractPath == "" && contractSHA == "" {
+		return emitError(jsonMode, stdout, stderr, "either --contract or --contract-sha is required with --from-db")
+	}
+
+	contractName := ""
+	baseRef := ""
+	if contractPath != "" {
+		c, err := contract.Load(contractPath, contract.LoadOptions{
+			RepoOverride:    repoOverride,
+			BaseRefOverride: baseOverride,
+		})
+		if err != nil {
+			return emitError(jsonMode, stdout, stderr, err.Error())
+		}
+		if err := validateHostPathOutsideRepo("--db", dbPath, c.CanonicalRepo); err != nil {
+			return emitError(jsonMode, stdout, stderr, err.Error())
+		}
+		contractSHA = c.SHA256
+		contractName = c.Name
+		baseRef = c.BaseRef
 	}
 
 	st, err := store.Open(dbPath)
@@ -251,8 +289,6 @@ func runCompareFromDB(dbPath, contractSHA, baseSHA, taskID, format string, jsonM
 	}
 
 	entries := make([]compare.Entry, len(runs))
-	contractName := ""
-	baseRef := ""
 	resolvedBaseSHA := baseSHA
 	for i, rec := range runs {
 		if contractName == "" {

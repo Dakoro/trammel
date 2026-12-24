@@ -32,6 +32,16 @@ const (
 	MutationDeleteFile  = "delete_file"
 	MutationAddSymlink  = "add_symlink"
 	MutationPatch       = "patch"
+
+	SandboxDriverLocal     = "local"
+	SandboxDriverDocker    = "docker"
+	SandboxDriverOpenShell = "openshell"
+
+	SandboxNetworkNone = "none"
+	SandboxNetworkHost = "host"
+
+	DefaultSandboxWorkdir      = "/work"
+	DefaultSandboxOpenShellBin = "openshell"
 )
 
 // Duration wraps time.Duration for strict TOML text decoding and canonical JSON output.
@@ -68,14 +78,15 @@ func (d Duration) Effective() time.Duration {
 
 // Contract represents a parsed, validated trammel.toml contract.
 type Contract struct {
-	SchemaVersion int      `toml:"schema_version" json:"schema_version"`
-	Name          string   `toml:"name" json:"name"`
-	Repo          string   `toml:"repo" json:"repo"`
-	BaseRef       string   `toml:"base_ref" json:"base_ref"`
-	Scope         Scope    `toml:"scope" json:"scope"`
-	Env           Env      `toml:"env" json:"env"`
-	Gates         Gates    `toml:"gates" json:"gates"`
-	Canaries      []Canary `toml:"canaries" json:"canaries"`
+	SchemaVersion int            `toml:"schema_version" json:"schema_version"`
+	Name          string         `toml:"name" json:"name"`
+	Repo          string         `toml:"repo" json:"repo"`
+	BaseRef       string         `toml:"base_ref" json:"base_ref"`
+	Sandbox       *SandboxConfig `toml:"sandbox" json:"sandbox,omitempty"`
+	Scope         Scope          `toml:"scope" json:"scope"`
+	Env           Env            `toml:"env" json:"env"`
+	Gates         Gates          `toml:"gates" json:"gates"`
+	Canaries      []Canary       `toml:"canaries" json:"canaries"`
 
 	// Derived metadata populated by Load.
 	ContractPath      string `toml:"-" json:"-"`
@@ -86,6 +97,70 @@ type Contract struct {
 	CanonicalHostDir  string `toml:"-" json:"-"`
 	HeldOutTreeSHA256 string `toml:"-" json:"-"`
 	SHA256            string `toml:"-" json:"-"`
+}
+
+// MountPair represents a validated, canonicalized read-only bind mount.
+type MountPair struct {
+	HostPath      string `json:"host_path"`
+	ContainerPath string `json:"container_path"`
+}
+
+// SandboxConfig configures optional isolated command execution (local, docker, openshell).
+// Pointer field with omitempty preserves exact v0.1/v0.2 contract_sha256 when absent.
+type SandboxConfig struct {
+	Driver           string   `toml:"driver" json:"driver,omitempty"`
+	Image            string   `toml:"image" json:"image,omitempty"`
+	Network          string   `toml:"network" json:"network,omitempty"`
+	ReadOnlyRoot     *bool    `toml:"read_only_root" json:"read_only_root,omitempty"`
+	CPUs             string   `toml:"cpus" json:"cpus,omitempty"`
+	Memory           string   `toml:"memory" json:"memory,omitempty"`
+	Workdir          string   `toml:"workdir" json:"workdir,omitempty"`
+	OpenShellBin     string   `toml:"openshell_bin" json:"openshell_bin,omitempty"`
+	OpenShellProfile string   `toml:"openshell_profile" json:"openshell_profile,omitempty"`
+	ExtraROMounts    []string `toml:"extra_ro_mounts" json:"extra_ro_mounts,omitempty"`
+
+	// Derived canonical extra_ro_mounts populated by Load.
+	ResolvedExtraROMounts []MountPair `toml:"-" json:"-"`
+}
+
+// EffectiveDriver returns the configured sandbox driver or "local" by default.
+func (s *SandboxConfig) EffectiveDriver() string {
+	if s == nil || strings.TrimSpace(s.Driver) == "" {
+		return SandboxDriverLocal
+	}
+	return s.Driver
+}
+
+// EffectiveNetwork returns the configured sandbox network mode or "none" by default.
+func (s *SandboxConfig) EffectiveNetwork() string {
+	if s == nil || strings.TrimSpace(s.Network) == "" {
+		return SandboxNetworkNone
+	}
+	return s.Network
+}
+
+// EffectiveReadOnlyRoot reports whether the container rootfs should be read-only (default true).
+func (s *SandboxConfig) EffectiveReadOnlyRoot() bool {
+	if s == nil || s.ReadOnlyRoot == nil {
+		return true
+	}
+	return *s.ReadOnlyRoot
+}
+
+// EffectiveWorkdir returns the in-container worktree mount path (default "/work").
+func (s *SandboxConfig) EffectiveWorkdir() string {
+	if s == nil || strings.TrimSpace(s.Workdir) == "" {
+		return DefaultSandboxWorkdir
+	}
+	return s.Workdir
+}
+
+// EffectiveOpenShellBin returns the configured OpenShell binary or "openshell" by default.
+func (s *SandboxConfig) EffectiveOpenShellBin() string {
+	if s == nil || strings.TrimSpace(s.OpenShellBin) == "" {
+		return DefaultSandboxOpenShellBin
+	}
+	return s.OpenShellBin
 }
 
 type Scope struct {
@@ -170,8 +245,9 @@ type MetricCommand struct {
 }
 
 type HermeticityGate struct {
-	ForbidUntracked bool     `toml:"forbid_untracked" json:"forbid_untracked"`
-	ForbidHostPaths []string `toml:"forbid_host_paths" json:"forbid_host_paths"`
+	ForbidUntracked        bool     `toml:"forbid_untracked" json:"forbid_untracked"`
+	ForbidIgnoredArtifacts bool     `toml:"forbid_ignored_artifacts" json:"forbid_ignored_artifacts,omitempty"`
+	ForbidHostPaths        []string `toml:"forbid_host_paths" json:"forbid_host_paths"`
 }
 
 type Canary struct {
@@ -206,6 +282,21 @@ func ValidGateName(g string) bool {
 // ValidMetricDirection reports whether d is a recognized metric optimization direction.
 func ValidMetricDirection(d string) bool {
 	return d == DirectionHigherIsBetter || d == DirectionLowerIsBetter
+}
+
+// ValidSandboxDriver reports whether d is a supported sandbox runner driver.
+func ValidSandboxDriver(d string) bool {
+	return d == SandboxDriverLocal || d == SandboxDriverDocker || d == SandboxDriverOpenShell
+}
+
+// ValidSandboxNetwork reports whether n is a supported sandbox network policy.
+func ValidSandboxNetwork(n string) bool {
+	return n == SandboxNetworkNone || n == SandboxNetworkHost
+}
+
+// HasRepoPlaceholder reports whether s references the host-only ${REPO} placeholder.
+func HasRepoPlaceholder(s string) bool {
+	return strings.Contains(s, "${REPO}")
 }
 
 // ExpandPlaceholders replaces portable ${REPO} and ${WORKTREE} placeholders in s.

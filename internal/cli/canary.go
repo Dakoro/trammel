@@ -14,6 +14,7 @@ import (
 	"github.com/dakoro/trammel/internal/canary"
 	"github.com/dakoro/trammel/internal/contract"
 	"github.com/dakoro/trammel/internal/report"
+	"github.com/dakoro/trammel/internal/runner"
 	"github.com/dakoro/trammel/internal/store"
 )
 
@@ -69,6 +70,7 @@ func runCanary(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	noProgress := fs.Bool("no-progress", false, "disable incremental progress lines on stderr in human mode")
 	dbPath := fs.String("db", "", "host-side SQLite database path for baseline caching")
 	noBaselineCache := fs.Bool("no-baseline-cache", false, "bypass cached baseline and re-execute baseline check")
+	sandboxFlag := fs.String("sandbox", "", "sandbox runner override: local|docker|openshell")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -94,6 +96,9 @@ func runCanary(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	if *jobs < 1 {
 		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--jobs must be >= 1 (got %d)", *jobs))
 	}
+	if *sandboxFlag != "" && !contract.ValidSandboxDriver(*sandboxFlag) {
+		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--sandbox must be local, docker, or openshell (got %q)", *sandboxFlag))
+	}
 
 	c, err := contract.Load(*contractPath, contract.LoadOptions{
 		RepoOverride:    *repoOverride,
@@ -104,6 +109,11 @@ func runCanary(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	}
 
 	if _, err := canary.SelectCanaries(c.Canaries, onlyFilter.values); err != nil {
+		return emitError(jsonMode, stdout, stderr, err.Error())
+	}
+
+	execRunner, err := runner.NewForContract(ctx, c, *sandboxFlag)
+	if err != nil {
 		return emitError(jsonMode, stdout, stderr, err.Error())
 	}
 
@@ -143,11 +153,13 @@ func runCanary(ctx context.Context, args []string, stdout, stderr io.Writer) int
 
 	verifyFn := func(vctx context.Context, ct *contract.Contract, rawDiff []byte) (report.Verdict, error) {
 		return ExecuteVerify(vctx, VerifyOptions{
-			Contract:   ct,
-			RawDiff:    rawDiff,
-			Stage:      StageFinal,
-			Disclosure: ct.Gates.HeldOut.Disclosure,
-			KeepGoing:  false,
+			Contract:        ct,
+			RawDiff:         rawDiff,
+			Stage:           StageFinal,
+			Disclosure:      ct.Gates.HeldOut.Disclosure,
+			KeepGoing:       false,
+			SandboxOverride: *sandboxFlag,
+			Runner:          execRunner,
 		})
 	}
 

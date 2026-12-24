@@ -66,7 +66,7 @@ const (
 	ExitFail  = 1
 	ExitError = 2
 
-	Version = "0.2.0"
+	Version = "0.3.0"
 )
 
 // Run executes the trammel CLI with explicit streams and returns the process exit code.
@@ -93,6 +93,10 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runBlindDiff(ctx, args[1:], stdout, stderr)
 	case "score":
 		return runScore(args[1:], stdout, stderr)
+	case "promote":
+		return runPromote(ctx, args[1:], stdin, stdout, stderr)
+	case "mcp":
+		return runMCP(ctx, args[1:], stdin, stdout, stderr)
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "trammel v%s\n", Version)
 		return ExitPass
@@ -112,11 +116,13 @@ func printUsage(w io.Writer) {
 Usage:
   trammel init [--out trammel.toml]
   trammel inspect --contract <path> [--repo <dir>] [--base <ref>] [--format human|json]
-  trammel verify --contract <path> (--diff <file|-> | --branch <ref> | --worktree <dir>) [options]
-  trammel canary --contract <path> [--repo <dir>] [--base <ref>] [--jobs N] [--only name,...] [--skip-baseline] [--no-progress] [--db <host-sqlite>] [--no-baseline-cache] [--format human|json]
+  trammel verify --contract <path> (--diff <file|-> | --branch <ref> | --worktree <dir>) [--sandbox local|docker|openshell] [options]
+  trammel canary --contract <path> [--repo <dir>] [--base <ref>] [--sandbox local|docker|openshell] [--jobs N] [--only name,...] [--skip-baseline] [--no-progress] [--db <host-sqlite>] [--no-baseline-cache] [--format human|json]
   trammel dead-ends [--db <host-sqlite>] [--format human|json] (list | show <id> | check | export) [options]
-  trammel compare --contract <path> --db <host-sqlite> --candidate <spec> [...] [options]
-  trammel compare --db <host-sqlite> --from-db --contract-sha <sha> [--base-sha <sha>] [--task-id <id>] [--format human|json]
+  trammel compare --contract <path> --db <host-sqlite> --candidate <spec> [...] [--sandbox local|docker|openshell] [options]
+  trammel compare --db <host-sqlite> --from-db (--contract <path> | --contract-sha <sha>) [--base-sha <sha>] [--task-id <id>] [--format human|json]
+  trammel promote --contract <path> (--diff <file|-> | --branch <ref> | --run-id <id>) [--repo <dir>] [--target-branch <branch>] [--expect-base-sha <sha>] [--expect-contract-sha <sha>] [--db <host-sqlite>] [--mode apply|commit|ff-merge] [--commit-message <msg>] [--disclosure opaque|summary|full] [--sandbox local|docker|openshell] [--dry-run] [--format human|json]
+  trammel mcp serve --readonly --contract <path> [--db <host-sqlite>] [--repo <dir>] [--transport stdio]
   trammel blind-diff --repo <dir> --base <ref> --out <dir> --manifest <host-manifest.json> [--seed N] <cond:rep:ref_or_diff> ...
   trammel score --spec <prereg.json> --manifest <host-manifest.json> --results <graded.json> [--format human|json]
 

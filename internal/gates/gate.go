@@ -75,6 +75,7 @@ type HostPathState struct {
 // HermeticitySnapshot records the pre-test worktree and host state used by HermeticityGate.
 type HermeticitySnapshot struct {
 	PreUntracked map[string]struct{}
+	PreIgnored   map[string]struct{}
 	HostPaths    []HostPathState
 }
 
@@ -107,12 +108,35 @@ func contractRepoDir(c *contract.Contract) string {
 }
 
 func runCommandInDir(ctx context.Context, ec EvalContext, id string, rawCmd []string, timeout time.Duration, workDir string) (CommandOutcome, *Finding, error) {
+	return runCommandWithMounts(ctx, ec, id, rawCmd, timeout, workDir, nil)
+}
+
+func runCommandWithMounts(ctx context.Context, ec EvalContext, id string, rawCmd []string, timeout time.Duration, workDir string, extraROMounts []runner.MountSpec) (CommandOutcome, *Finding, error) {
 	if ec.Runner == nil {
 		return CommandOutcome{}, nil, fmt.Errorf("runner is nil")
 	}
-	repoDir := contractRepoDir(ec.Contract)
-	expandedCmd := contract.ExpandCommand(rawCmd, repoDir, workDir)
-	expandedEnv := contract.ExpandEnvSet(ec.Contract.Env.Set, repoDir, workDir)
+
+	var expandedCmd []string
+	var expandedEnv map[string]string
+	if ec.Runner.IsIsolated() {
+		for _, arg := range rawCmd {
+			if contract.HasRepoPlaceholder(arg) {
+				return CommandOutcome{}, nil, fmt.Errorf("security violation: placeholder ${REPO} is forbidden in isolated sandbox mode")
+			}
+		}
+		for k, v := range ec.Contract.Env.Set {
+			if contract.HasRepoPlaceholder(v) {
+				return CommandOutcome{}, nil, fmt.Errorf("security violation: placeholder ${REPO} is forbidden in env.set[%q] in isolated sandbox mode", k)
+			}
+		}
+		containerWorkdir := ec.Runner.ContainerWorkdir()
+		expandedCmd = contract.ExpandCommand(rawCmd, "", containerWorkdir)
+		expandedEnv = contract.ExpandEnvSet(ec.Contract.Env.Set, "", containerWorkdir)
+	} else {
+		repoDir := contractRepoDir(ec.Contract)
+		expandedCmd = contract.ExpandCommand(rawCmd, repoDir, workDir)
+		expandedEnv = contract.ExpandEnvSet(ec.Contract.Env.Set, repoDir, workDir)
+	}
 
 	res, err := ec.Runner.Run(ctx, runner.CommandSpec{
 		Cmd:            expandedCmd,
@@ -120,6 +144,7 @@ func runCommandInDir(ctx context.Context, ec EvalContext, id string, rawCmd []st
 		Timeout:        timeout,
 		EnvPassthrough: ec.Contract.Env.Passthrough,
 		EnvSet:         expandedEnv,
+		ExtraROMounts:  extraROMounts,
 	})
 	if err != nil {
 		return CommandOutcome{}, nil, fmt.Errorf("command %q execution error: %w", id, err)

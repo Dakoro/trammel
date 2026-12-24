@@ -246,6 +246,14 @@ func validateAndFinalize(c *Contract) error {
 		return err
 	}
 
+	// Sandbox validation (runs after repo & held_out canonicalization so
+	// extra_ro_mounts can be checked against both CanonicalRepo and CanonicalHostDir).
+	if c.Sandbox != nil {
+		if err := validateSandbox(c); err != nil {
+			return err
+		}
+	}
+
 	// Canaries validation.
 	canaryNames := make(map[string]struct{})
 	for i, cn := range c.Canaries {
@@ -583,12 +591,13 @@ func hashHostDir(rootDir string) (string, error) {
 }
 
 type canonicalContract struct {
-	SchemaVersion int      `json:"schema_version"`
-	Name          string   `json:"name"`
-	Scope         Scope    `json:"scope"`
-	Env           Env      `json:"env"`
-	Gates         Gates    `json:"gates"`
-	Canaries      []Canary `json:"canaries"`
+	SchemaVersion int            `json:"schema_version"`
+	Name          string         `json:"name"`
+	Sandbox       *SandboxConfig `json:"sandbox,omitempty"`
+	Scope         Scope          `json:"scope"`
+	Env           Env            `json:"env"`
+	Gates         Gates          `json:"gates"`
+	Canaries      []Canary       `json:"canaries"`
 }
 
 type canonicalPayload struct {
@@ -604,6 +613,7 @@ func computeContractSHA256(c *Contract) (string, error) {
 		Contract: canonicalContract{
 			SchemaVersion: c.SchemaVersion,
 			Name:          c.Name,
+			Sandbox:       c.Sandbox,
 			Scope:         c.Scope,
 			Env:           c.Env,
 			Gates:         c.Gates,
@@ -617,4 +627,126 @@ func computeContractSHA256(c *Contract) (string, error) {
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:]), nil
+}
+
+func validateSandbox(c *Contract) error {
+	sb := c.Sandbox
+	if sb.Driver != "" && !ValidSandboxDriver(sb.Driver) {
+		return fmt.Errorf("sandbox.driver must be local, docker, or openshell (got %q)", sb.Driver)
+	}
+	if sb.Network != "" && !ValidSandboxNetwork(sb.Network) {
+		return fmt.Errorf("sandbox.network must be none or host (got %q)", sb.Network)
+	}
+	if sb.EffectiveDriver() == SandboxDriverDocker && strings.TrimSpace(sb.Image) == "" {
+		return fmt.Errorf("sandbox.image is required when sandbox.driver is %q", SandboxDriverDocker)
+	}
+
+	effectiveWorkdir := sb.EffectiveWorkdir()
+	if sb.Workdir != "" {
+		if err := validateCleanContainerAbsPath("sandbox.workdir", sb.Workdir); err != nil {
+			return err
+		}
+		effectiveWorkdir = sb.Workdir
+	}
+
+	if strings.ContainsAny(sb.CPUs, "\x00\r\n") {
+		return fmt.Errorf("sandbox.cpus contains invalid control characters")
+	}
+	if strings.ContainsAny(sb.Memory, "\x00\r\n") {
+		return fmt.Errorf("sandbox.memory contains invalid control characters")
+	}
+
+	var heldOutContainerMount string
+	if c.Gates.HeldOut.IsConfigured() {
+		heldOutContainerMount = path.Join(effectiveWorkdir, c.Gates.HeldOut.MountTo)
+	}
+
+	seenTargets := make(map[string]struct{}, len(sb.ExtraROMounts))
+	resolvedMounts := make([]MountPair, 0, len(sb.ExtraROMounts))
+	for i, raw := range sb.ExtraROMounts {
+		parts := strings.Split(raw, ":")
+		if len(parts) != 2 || strings.TrimSpace(parts[0]) == "" || strings.TrimSpace(parts[1]) == "" {
+			return fmt.Errorf("sandbox.extra_ro_mounts[%d] %q: expected <host_path>:<container_path>", i, raw)
+		}
+		rawHost := parts[0]
+		containerPath := parts[1]
+		if strings.ContainsRune(rawHost, '\x00') {
+			return fmt.Errorf("sandbox.extra_ro_mounts[%d]: host_path contains NUL byte", i)
+		}
+		if err := validateCleanContainerAbsPath(fmt.Sprintf("sandbox.extra_ro_mounts[%d] container_path", i), containerPath); err != nil {
+			return err
+		}
+		if containerPath == effectiveWorkdir {
+			return fmt.Errorf("sandbox.extra_ro_mounts[%d]: container_path %q must not equal sandbox.workdir (%q)", i, containerPath, effectiveWorkdir)
+		}
+		if heldOutContainerMount != "" && containerPath == heldOutContainerMount {
+			return fmt.Errorf("sandbox.extra_ro_mounts[%d]: container_path %q collides with held_out mount target", i, containerPath)
+		}
+		if _, dup := seenTargets[containerPath]; dup {
+			return fmt.Errorf("sandbox.extra_ro_mounts[%d]: duplicate container_path %q", i, containerPath)
+		}
+		seenTargets[containerPath] = struct{}{}
+
+		hostResolved, err := expandHostMountPath(c.ContractDir, rawHost)
+		if err != nil {
+			return fmt.Errorf("sandbox.extra_ro_mounts[%d]: resolve host_path %q: %w", i, rawHost, err)
+		}
+		canonHost, err := CanonicalPath(hostResolved)
+		if err != nil {
+			return fmt.Errorf("sandbox.extra_ro_mounts[%d]: canonicalize host_path %q: %w", i, rawHost, err)
+		}
+
+		// Security invariant: extra_ro_mounts must never expose repo or held_out.host_dir.
+		if IsPathWithin(c.CanonicalRepo, canonHost) || IsPathWithin(canonHost, c.CanonicalRepo) {
+			return fmt.Errorf("security violation: sandbox.extra_ro_mounts[%d] host_path (%q -> %q) must not overlap repo (%q)",
+				i, rawHost, canonHost, c.CanonicalRepo)
+		}
+		if c.CanonicalHostDir != "" && (IsPathWithin(c.CanonicalHostDir, canonHost) || IsPathWithin(canonHost, c.CanonicalHostDir)) {
+			return fmt.Errorf("security violation: sandbox.extra_ro_mounts[%d] host_path (%q) must not overlap gates.held_out.host_dir",
+				i, rawHost)
+		}
+
+		resolvedMounts = append(resolvedMounts, MountPair{
+			HostPath:      canonHost,
+			ContainerPath: containerPath,
+		})
+	}
+	sb.ResolvedExtraROMounts = resolvedMounts
+	return nil
+}
+
+func validateCleanContainerAbsPath(field, p string) error {
+	if p == "" {
+		return fmt.Errorf("%s cannot be empty", field)
+	}
+	if strings.ContainsRune(p, '\x00') || strings.ContainsAny(p, "\r\n") {
+		return fmt.Errorf("%s contains invalid characters", field)
+	}
+	if !strings.HasPrefix(p, "/") {
+		return fmt.Errorf("%s %q must be an absolute path", field, p)
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == ".." {
+			return fmt.Errorf("%s %q must not contain '..'", field, p)
+		}
+	}
+	cleaned := path.Clean(p)
+	if cleaned != p || cleaned == "/" {
+		return fmt.Errorf("%s %q must be a clean non-root absolute path", field, p)
+	}
+	return nil
+}
+
+func expandHostMountPath(contractDir, raw string) (string, error) {
+	if raw == "~" || strings.HasPrefix(raw, "~/") {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return "", err
+		}
+		if raw == "~" {
+			return filepath.Clean(home), nil
+		}
+		return filepath.Clean(filepath.Join(home, raw[2:])), nil
+	}
+	return resolveRelativeTo(contractDir, raw), nil
 }

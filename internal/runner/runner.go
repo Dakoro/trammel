@@ -16,6 +16,13 @@ const (
 	defaultSafePATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 )
 
+// MountSpec describes a host-to-container bind mount for isolated runners.
+type MountSpec struct {
+	HostPath      string
+	ContainerPath string
+	ReadOnly      bool
+}
+
 // CommandSpec describes a command invocation for a Runner implementation.
 type CommandSpec struct {
 	Cmd            []string
@@ -23,6 +30,7 @@ type CommandSpec struct {
 	Timeout        time.Duration
 	EnvPassthrough []string
 	EnvSet         map[string]string
+	ExtraROMounts  []MountSpec
 	MaxBytes       int
 }
 
@@ -40,6 +48,8 @@ type CommandResult struct {
 // Runner is the narrow execution boundary used by all gates.
 type Runner interface {
 	Run(ctx context.Context, spec CommandSpec) (CommandResult, error)
+	IsIsolated() bool
+	ContainerWorkdir() string
 }
 
 // limitedBuffer captures up to limit bytes while draining any excess writes
@@ -124,4 +134,30 @@ func buildSanitizedEnv(homeDir, tmpDir string, passthrough []string, set map[str
 		env = append(env, k+"="+envMap[k])
 	}
 	return env
+}
+
+// buildIsolatedEnv constructs a strictly whitelisted KEY=VAL list containing
+// only explicitly passthrough'd host variables and env.set overrides.
+func buildIsolatedEnv(passthrough []string, set map[string]string) []string {
+	envMap := make(map[string]string, len(passthrough)+len(set))
+	for _, name := range passthrough {
+		if val, ok := os.LookupEnv(name); ok {
+			envMap[name] = val
+		}
+	}
+	for k, v := range set {
+		envMap[k] = v
+	}
+
+	keys := make([]string, 0, len(envMap))
+	for k := range envMap {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+envMap[k])
+	}
+	return out
 }

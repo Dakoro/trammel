@@ -25,6 +25,9 @@ func NewLocalRunner() *LocalRunner {
 	return &LocalRunner{DefaultMaxBytes: DefaultMaxBytes}
 }
 
+func (r *LocalRunner) IsIsolated() bool         { return false }
+func (r *LocalRunner) ContainerWorkdir() string { return "" }
+
 func (r *LocalRunner) Run(ctx context.Context, spec CommandSpec) (CommandResult, error) {
 	if len(spec.Cmd) == 0 || spec.Cmd[0] == "" {
 		return CommandResult{}, fmt.Errorf("empty command")

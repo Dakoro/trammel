@@ -6,11 +6,13 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/dakoro/trammel/internal/contract"
+	"github.com/dakoro/trammel/internal/runner"
 )
 
 // HeldOutGate temporarily mounts host-side held-out files into mount_to inside
@@ -35,17 +37,40 @@ func (g *HeldOutGate) Run(ctx context.Context, ec EvalContext) (Result, error) {
 		return res, nil
 	}
 
-	cleanup, err := mountHeldOutDir(ec.Contract.CanonicalHostDir, ec.WorktreeDir, ho.MountTo)
-	if err != nil {
-		return res, fmt.Errorf("mount held_out directory: %w", err)
+	var (
+		cleanup     func() error
+		extraMounts []runner.MountSpec
+		err         error
+	)
+
+	if ec.Runner != nil && ec.Runner.IsIsolated() {
+		// In isolated sandbox mode, never copy held_out files onto the worktree disk.
+		// Prepare an empty mountpoint directory (removed on defer) and bind-mount
+		// held_out.host_dir directly read-only for this gate only.
+		cleanup, err = prepareEmptyMountPoint(ec.WorktreeDir, ho.MountTo)
+		if err != nil {
+			return res, fmt.Errorf("prepare held_out mount point: %w", err)
+		}
+		extraMounts = []runner.MountSpec{
+			{
+				HostPath:      ec.Contract.CanonicalHostDir,
+				ContainerPath: path.Join(ec.Runner.ContainerWorkdir(), filepath.ToSlash(ho.MountTo)),
+				ReadOnly:      true,
+			},
+		}
+	} else {
+		cleanup, err = mountHeldOutDir(ec.Contract.CanonicalHostDir, ec.WorktreeDir, ho.MountTo)
+		if err != nil {
+			return res, fmt.Errorf("mount held_out directory: %w", err)
+		}
 	}
-	// Guarantee unmount before HermeticityGate executes.
+	// Guarantee unmount / mountpoint cleanup before HermeticityGate executes.
 	defer func() {
 		_ = cleanup()
 	}()
 
 	for _, cmdRule := range ho.Commands {
-		outcome, finding, err := runCommandRule(ctx, ec, cmdRule)
+		outcome, finding, err := runCommandWithMounts(ctx, ec, cmdRule.ID, cmdRule.Cmd, cmdRule.Timeout.Effective(), ec.WorktreeDir, extraMounts)
 		if err != nil {
 			return res, err
 		}
@@ -244,6 +269,73 @@ func safeRemovePathWithin(canonWT, target string, recursive bool) error {
 		return err
 	}
 	return nil
+}
+
+// prepareEmptyMountPoint ensures worktreeDir/mountTo exists as an empty
+// directory for an isolated :ro bind mount without copying any held_out files.
+// Its idempotent cleanup removes only directories newly created by this call.
+func prepareEmptyMountPoint(worktreeDir, mountTo string) (func() error, error) {
+	if err := contract.ValidateSafeRelPath(mountTo); err != nil {
+		return nil, fmt.Errorf("invalid mount_to %q: %w", mountTo, err)
+	}
+
+	canonWT, err := contract.CanonicalPath(worktreeDir)
+	if err != nil {
+		return nil, fmt.Errorf("canonicalize worktree: %w", err)
+	}
+
+	dstRoot := filepath.Join(canonWT, filepath.FromSlash(mountTo))
+	if !contract.IsPathWithin(canonWT, dstRoot) {
+		return nil, fmt.Errorf("mount target %q escapes worktree", mountTo)
+	}
+
+	var createdDirs []string
+	cleaned := false
+	cleanup := func() error {
+		if cleaned {
+			return nil
+		}
+		cleaned = true
+		var firstErr error
+		for i := len(createdDirs) - 1; i >= 0; i-- {
+			if err := safeRemovePathWithin(canonWT, createdDirs[i], true); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		return firstErr
+	}
+
+	parts := strings.Split(filepath.ToSlash(mountTo), "/")
+	cur := canonWT
+	for _, part := range parts {
+		if part == "" || part == "." {
+			continue
+		}
+		cur = filepath.Join(cur, part)
+		info, err := os.Lstat(cur)
+		if err == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				_ = cleanup()
+				return nil, fmt.Errorf("symlink detected in mount path %q", cur)
+			}
+			if !info.IsDir() {
+				_ = cleanup()
+				return nil, fmt.Errorf("non-directory exists along mount path %q", cur)
+			}
+			continue
+		}
+		if !os.IsNotExist(err) {
+			_ = cleanup()
+			return nil, err
+		}
+		if err := os.Mkdir(cur, 0o755); err != nil {
+			_ = cleanup()
+			return nil, err
+		}
+		createdDirs = append(createdDirs, cur)
+	}
+
+	return cleanup, nil
 }
 
 func copyFile(src, dst string, perm fs.FileMode) error {
