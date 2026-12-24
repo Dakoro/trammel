@@ -26,6 +26,7 @@ const (
 type VerifyOptions struct {
 	Contract   *contract.Contract
 	RawDiff    []byte
+	BaseSHA    string // Optional pinned base commit SHA; resolved from Contract.BaseRef if empty.
 	Stage      string
 	Disclosure string
 	KeepGoing  bool
@@ -67,14 +68,17 @@ func ExecuteVerify(ctx context.Context, opts VerifyOptions) (report.Verdict, err
 		return v, err
 	}
 
-	baseSHA, err := gitwt.ResolveRef(ctx, c.CanonicalRepo, c.BaseRef)
-	if err != nil {
-		v := report.NewVerdict(c, stage, "", disclosure, parsedDiff)
-		v.DiffSHA256 = diffHash
-		v.DurationMS = time.Since(start).Milliseconds()
-		v.Status = report.VerdictError
-		v.Error = err.Error()
-		return v, err
+	baseSHA := opts.BaseSHA
+	if baseSHA == "" {
+		baseSHA, err = gitwt.ResolveRef(ctx, c.CanonicalRepo, c.BaseRef)
+		if err != nil {
+			v := report.NewVerdict(c, stage, "", disclosure, parsedDiff)
+			v.DiffSHA256 = diffHash
+			v.DurationMS = time.Since(start).Milliseconds()
+			v.Status = report.VerdictError
+			v.Error = err.Error()
+			return v, err
+		}
 	}
 
 	v := report.NewVerdict(c, stage, baseSHA, disclosure, parsedDiff)

@@ -333,9 +333,81 @@ FROM runs WHERE id = ?`, id).Scan(
 	return rec, true, nil
 }
 
-// RecordVerifyRun persists both the full/redacted verdict in `runs` and, when
-// status == FAIL, upserts the corresponding safe record into `dead_ends`.
+// RunFilter narrows queries against the `runs` table.
+type RunFilter struct {
+	ContractSHA string
+	BaseSHA     string
+	TaskID      string
+}
+
+// ListRuns returns run records matching f ordered by timestamp DESC, rowid DESC.
+func (s *Store) ListRuns(f RunFilter) ([]RunRecord, error) {
+	var where []string
+	var args []any
+
+	if f.ContractSHA != "" {
+		where = append(where, "contract_sha256 = ?")
+		args = append(args, f.ContractSHA)
+	}
+	if f.BaseSHA != "" {
+		where = append(where, "base_sha = ?")
+		args = append(args, f.BaseSHA)
+	}
+	if f.TaskID != "" {
+		where = append(where, "task_id = ?")
+		args = append(args, f.TaskID)
+	}
+
+	query := `
+SELECT id, timestamp, command, contract_name, contract_sha256,
+       base_ref, base_sha, diff_sha256, stage, disclosure,
+       status, duration_ms, files_changed, lines_added, lines_deleted,
+       net_loc, model, harness, task_id, label,
+       metrics_json, verdict_json, redacted_verdict_json
+FROM runs`
+	if len(where) > 0 {
+		query += " WHERE " + strings.Join(where, " AND ")
+	}
+	query += " ORDER BY timestamp DESC, rowid DESC"
+
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list runs: %w", err)
+	}
+	defer rows.Close()
+
+	out := make([]RunRecord, 0)
+	for rows.Next() {
+		var rec RunRecord
+		if err := rows.Scan(
+			&rec.ID, &rec.Timestamp, &rec.Command, &rec.ContractName, &rec.ContractSHA256,
+			&rec.BaseRef, &rec.BaseSHA, &rec.DiffSHA256, &rec.Stage, &rec.Disclosure,
+			&rec.Status, &rec.DurationMS, &rec.FilesChanged, &rec.LinesAdded, &rec.LinesDeleted,
+			&rec.NetLOC, &rec.Model, &rec.Harness, &rec.TaskID, &rec.Label,
+			&rec.MetricsJSON, &rec.VerdictJSON, &rec.RedactedVerdictJSON,
+		); err != nil {
+			return nil, fmt.Errorf("scan run: %w", err)
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate runs: %w", err)
+	}
+	return out, nil
+}
+
+// RecordVerifyRun persists both the full/redacted verdict in `runs` (command="verify")
+// and, when status == FAIL, upserts the corresponding safe record into `dead_ends`.
 func (s *Store) RecordVerifyRun(fullVerdict, publicVerdict report.Verdict, prov Provenance) (string, error) {
+	return s.RecordCommandRun("verify", fullVerdict, publicVerdict, prov)
+}
+
+// RecordCommandRun persists both the full/redacted verdict in `runs` under command
+// and, when status == FAIL, upserts the corresponding safe record into `dead_ends`.
+func (s *Store) RecordCommandRun(command string, fullVerdict, publicVerdict report.Verdict, prov Provenance) (string, error) {
+	if command == "" {
+		command = "verify"
+	}
 	fullJSON, err := json.Marshal(fullVerdict)
 	if err != nil {
 		return "", fmt.Errorf("marshal full verdict: %w", err)
@@ -355,7 +427,7 @@ func (s *Store) RecordVerifyRun(fullVerdict, publicVerdict report.Verdict, prov 
 
 	rec := RunRecord{
 		Timestamp:           fullVerdict.Timestamp,
-		Command:             "verify",
+		Command:             command,
 		ContractName:        fullVerdict.ContractName,
 		ContractSHA256:      fullVerdict.ContractSHA256,
 		BaseRef:             fullVerdict.BaseRef,

@@ -66,7 +66,7 @@ const (
 	ExitFail  = 1
 	ExitError = 2
 
-	Version = "0.1.1"
+	Version = "0.2.0"
 )
 
 // Run executes the trammel CLI with explicit streams and returns the process exit code.
@@ -87,6 +87,12 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runCanary(ctx, args[1:], stdout, stderr)
 	case "dead-ends":
 		return runDeadEnds(ctx, args[1:], stdin, stdout, stderr)
+	case "compare":
+		return runCompare(ctx, args[1:], stdin, stdout, stderr)
+	case "blind-diff":
+		return runBlindDiff(ctx, args[1:], stdout, stderr)
+	case "score":
+		return runScore(args[1:], stdout, stderr)
 	case "version", "--version", "-v":
 		fmt.Fprintf(stdout, "trammel v%s\n", Version)
 		return ExitPass
@@ -109,11 +115,15 @@ Usage:
   trammel verify --contract <path> (--diff <file|-> | --branch <ref> | --worktree <dir>) [options]
   trammel canary --contract <path> [--repo <dir>] [--base <ref>] [--jobs N] [--only name,...] [--skip-baseline] [--no-progress] [--db <host-sqlite>] [--no-baseline-cache] [--format human|json]
   trammel dead-ends [--db <host-sqlite>] [--format human|json] (list | show <id> | check | export) [options]
+  trammel compare --contract <path> --db <host-sqlite> --candidate <spec> [...] [options]
+  trammel compare --db <host-sqlite> --from-db --contract-sha <sha> [--base-sha <sha>] [--task-id <id>] [--format human|json]
+  trammel blind-diff --repo <dir> --base <ref> --out <dir> --manifest <host-manifest.json> [--seed N] <cond:rep:ref_or_diff> ...
+  trammel score --spec <prereg.json> --manifest <host-manifest.json> --results <graded.json> [--format human|json]
 
 Exit codes:
-  0  PASS (or all canaries caught)
-  1  FAIL (gate rejected or canary missed)
-  2  ERROR (invalid contract, ref/diff error, infrastructure error)
+  0  PASS (or all canaries caught / compare >=1 PASS / score PROMOTE|HOLD)
+  1  FAIL (gate rejected / canary missed / known dead-end / compare 0 PASS / score REJECT)
+  2  ERROR (invalid contract, security violation, ref/diff error, infrastructure error)
 `)
 }
 
