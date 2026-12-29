@@ -149,12 +149,12 @@ func ListIgnoredArtifacts(ctx context.Context, dir string) ([]string, error) {
 	return ignored, nil
 }
 
-// CheckRepoClean verifies that repoDir has an empty `git status --porcelain`
-// and no in-progress merge, rebase, or cherry-pick state.
-func CheckRepoClean(ctx context.Context, repoDir string) error {
+// HasInProgressGitOp reports whether repoDir has an active merge, rebase, or
+// cherry-pick marker inside its git-dir. Returns the marker name if present.
+func HasInProgressGitOp(ctx context.Context, repoDir string) (string, error) {
 	gitDirOut, err := runGit(ctx, repoDir, nil, "rev-parse", "--git-dir")
 	if err != nil {
-		return fmt.Errorf("resolve git-dir for %q: %w", repoDir, err)
+		return "", fmt.Errorf("resolve git-dir for %q: %w", repoDir, err)
 	}
 	gitDir := strings.TrimSpace(string(gitDirOut))
 	if !filepath.IsAbs(gitDir) {
@@ -170,10 +170,23 @@ func CheckRepoClean(ctx context.Context, repoDir string) error {
 	}
 	for _, marker := range inProgressMarkers {
 		if _, err := os.Stat(filepath.Join(gitDir, marker)); err == nil {
-			return fmt.Errorf("repository %q has an in-progress git operation (%s present)", repoDir, marker)
+			return marker, nil
 		} else if !os.IsNotExist(err) {
-			return fmt.Errorf("check git state %q: %w", marker, err)
+			return "", fmt.Errorf("check git state %q: %w", marker, err)
 		}
+	}
+	return "", nil
+}
+
+// CheckRepoClean verifies that repoDir has an empty `git status --porcelain`
+// and no in-progress merge, rebase, or cherry-pick state.
+func CheckRepoClean(ctx context.Context, repoDir string) error {
+	marker, err := HasInProgressGitOp(ctx, repoDir)
+	if err != nil {
+		return err
+	}
+	if marker != "" {
+		return fmt.Errorf("repository %q has an in-progress git operation (%s present)", repoDir, marker)
 	}
 
 	statusOut, err := runGit(ctx, repoDir, nil, "status", "--porcelain")
@@ -182,6 +195,71 @@ func CheckRepoClean(ctx context.Context, repoDir string) error {
 	}
 	if len(bytes.TrimSpace(statusOut)) > 0 {
 		return fmt.Errorf("repository %q is not clean (uncommitted or untracked changes present)", repoDir)
+	}
+	return nil
+}
+
+// DirtyPaths returns the sorted unique list of modified, staged, or untracked
+// non-ignored repository-relative paths reported by `git status --porcelain -uall -z`.
+func DirtyPaths(ctx context.Context, repoDir string) ([]string, error) {
+	out, err := runGit(ctx, repoDir, nil, "status", "--porcelain", "-uall", "-z")
+	if err != nil {
+		return nil, fmt.Errorf("git status --porcelain -uall -z: %w", err)
+	}
+	if len(out) == 0 {
+		return nil, nil
+	}
+	parts := bytes.Split(out, []byte{0})
+	seen := make(map[string]struct{})
+	var paths []string
+	addPath := func(raw string) {
+		clean := strings.TrimPrefix(filepath.ToSlash(raw), "./")
+		if clean == "" {
+			return
+		}
+		if _, dup := seen[clean]; dup {
+			return
+		}
+		seen[clean] = struct{}{}
+		paths = append(paths, clean)
+	}
+	for i := 0; i < len(parts); i++ {
+		tok := parts[i]
+		if len(tok) < 4 {
+			continue
+		}
+		x, y := tok[0], tok[1]
+		addPath(string(tok[3:]))
+		if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+			if i+1 < len(parts) {
+				i++
+				addPath(string(parts[i]))
+			}
+		}
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+// CommitMessageBody returns the raw commit message body (`git log -1 --format=%B`)
+// for ref in repoDir.
+func CommitMessageBody(ctx context.Context, repoDir, ref string) (string, error) {
+	if strings.TrimSpace(ref) == "" {
+		return "", fmt.Errorf("empty git ref")
+	}
+	out, err := runGit(ctx, repoDir, nil, "log", "-1", "--format=%B", ref)
+	if err != nil {
+		return "", fmt.Errorf("read commit message for %q: %w", ref, err)
+	}
+	return string(out), nil
+}
+
+// PruneWorktrees executes `git worktree prune` under the repository metadata lock.
+func PruneWorktrees(ctx context.Context, repoDir string) error {
+	unlock := lockRepoMetadata(repoDir)
+	defer unlock()
+	if _, err := runGit(ctx, repoDir, nil, "worktree", "prune"); err != nil {
+		return fmt.Errorf("git worktree prune: %w", err)
 	}
 	return nil
 }
@@ -237,16 +315,16 @@ func ExtractDiffBetweenSHAs(ctx context.Context, repoDir, baseSHA, targetSHA str
 }
 
 // ApplyDiffToRepo checks and applies rawDiff to repoDir (to the working tree,
-// or to both index and working tree when index is true).
+// or to both index and working tree when index is true) with core.fsync=all.
 func ApplyDiffToRepo(ctx context.Context, repoDir string, rawDiff []byte, index bool) error {
 	if len(bytes.TrimSpace(rawDiff)) == 0 {
 		return nil
 	}
 	checkArgs := []string{"apply", "--check", "--whitespace=nowarn"}
-	applyArgs := []string{"apply", "--whitespace=nowarn"}
+	applyArgs := []string{"-c", "core.fsync=all", "apply", "--whitespace=nowarn"}
 	if index {
 		checkArgs = []string{"apply", "--check", "--index", "--whitespace=nowarn"}
-		applyArgs = []string{"apply", "--index", "--whitespace=nowarn"}
+		applyArgs = []string{"-c", "core.fsync=all", "apply", "--index", "--whitespace=nowarn"}
 	}
 	if _, err := runGit(ctx, repoDir, rawDiff, checkArgs...); err != nil {
 		return fmt.Errorf("diff check failed in target repo: %w", err)
@@ -257,10 +335,10 @@ func ApplyDiffToRepo(ctx context.Context, repoDir string, rawDiff []byte, index 
 	return nil
 }
 
-// CommitRepo creates a commit in repoDir with the exact commit message provided
-// via stdin and returns the resulting HEAD commit SHA.
+// CommitRepo creates a commit in repoDir with core.fsync=all using the exact
+// commit message provided via stdin and returns the resulting HEAD commit SHA.
 func CommitRepo(ctx context.Context, repoDir, message string) (string, error) {
-	if _, err := runGit(ctx, repoDir, []byte(message), "commit", "-F", "-"); err != nil {
+	if _, err := runGit(ctx, repoDir, []byte(message), "-c", "core.fsync=all", "commit", "-F", "-"); err != nil {
 		return "", fmt.Errorf("git commit failed: %w", err)
 	}
 	newSHA, err := ResolveRef(ctx, repoDir, "HEAD")
@@ -270,12 +348,12 @@ func CommitRepo(ctx context.Context, repoDir, message string) (string, error) {
 	return newSHA, nil
 }
 
-// ResetHard resets repoDir's index and working tree to sha.
+// ResetHard resets repoDir's index and working tree to sha with core.fsync=all.
 func ResetHard(ctx context.Context, repoDir, sha string) error {
 	if !isHexSHA(sha) {
 		return fmt.Errorf("invalid commit SHA %q for reset --hard", sha)
 	}
-	if _, err := runGit(ctx, repoDir, nil, "reset", "--hard", sha); err != nil {
+	if _, err := runGit(ctx, repoDir, nil, "-c", "core.fsync=all", "reset", "--hard", sha); err != nil {
 		return fmt.Errorf("git reset --hard %s failed: %w", sha, err)
 	}
 	return nil
@@ -290,12 +368,28 @@ func CleanUntracked(ctx context.Context, repoDir string) error {
 	return nil
 }
 
-// FastForwardMerge fast-forward merges targetSHA onto HEAD and returns the new HEAD SHA.
+// CleanSpecificUntracked removes only the specified untracked repository-relative
+// paths via `git clean -fd -- <paths>`.
+func CleanSpecificUntracked(ctx context.Context, repoDir string, relPaths []string) error {
+	if len(relPaths) == 0 {
+		return nil
+	}
+	args := make([]string, 0, len(relPaths)+3)
+	args = append(args, "clean", "-fd", "--")
+	args = append(args, relPaths...)
+	if _, err := runGit(ctx, repoDir, nil, args...); err != nil {
+		return fmt.Errorf("git clean -fd -- %v failed: %w", relPaths, err)
+	}
+	return nil
+}
+
+// FastForwardMerge fast-forward merges targetSHA onto HEAD with core.fsync=all
+// and returns the new HEAD SHA.
 func FastForwardMerge(ctx context.Context, repoDir, targetSHA string) (string, error) {
 	if !isHexSHA(targetSHA) {
 		return "", fmt.Errorf("invalid commit SHA %q for ff-merge", targetSHA)
 	}
-	if _, err := runGit(ctx, repoDir, nil, "merge", "--ff-only", targetSHA); err != nil {
+	if _, err := runGit(ctx, repoDir, nil, "-c", "core.fsync=all", "merge", "--ff-only", targetSHA); err != nil {
 		return "", fmt.Errorf("git merge --ff-only %s failed: %w", targetSHA, err)
 	}
 	newSHA, err := ResolveRef(ctx, repoDir, "HEAD")

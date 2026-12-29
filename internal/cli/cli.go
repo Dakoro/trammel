@@ -19,6 +19,7 @@ import (
 type jsonErrorPayload struct {
 	SchemaVersion int    `json:"schema_version"`
 	Status        string `json:"status"`
+	Reason        string `json:"reason,omitempty"`
 	Error         string `json:"error"`
 	Timestamp     string `json:"timestamp"`
 }
@@ -44,11 +45,19 @@ func wantsJSON(args []string) bool {
 // emitError outputs a structured JSON ERROR payload to stdout when jsonMode is true,
 // or a plain error line to stderr otherwise, always returning ExitError (2).
 func emitError(jsonMode bool, stdout, stderr io.Writer, msg string) int {
+	return emitErrorWithReason(jsonMode, stdout, stderr, "", msg)
+}
+
+func emitErrorWithReason(jsonMode bool, stdout, stderr io.Writer, reason, msg string) int {
 	cleanMsg := strings.TrimSpace(msg)
+	if reason != "" && !strings.Contains(cleanMsg, reason) {
+		cleanMsg = fmt.Sprintf("%s: %s", reason, cleanMsg)
+	}
 	if jsonMode {
 		payload := jsonErrorPayload{
 			SchemaVersion: contract.SchemaVersion1,
 			Status:        "ERROR",
+			Reason:        reason,
 			Error:         cleanMsg,
 			Timestamp:     time.Now().UTC().Format(time.RFC3339),
 		}
@@ -95,6 +104,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runScore(args[1:], stdout, stderr)
 	case "promote":
 		return runPromote(ctx, args[1:], stdin, stdout, stderr)
+	case "escalate":
+		return runEscalate(ctx, args[1:], stdout, stderr)
 	case "mcp":
 		return runMCP(ctx, args[1:], stdin, stdout, stderr)
 	case "version", "--version", "-v":
@@ -121,7 +132,8 @@ Usage:
   trammel dead-ends [--db <host-sqlite>] [--format human|json] (list | show <id> | check | export) [options]
   trammel compare --contract <path> --db <host-sqlite> --candidate <spec> [...] [--sandbox local|docker|openshell] [options]
   trammel compare --db <host-sqlite> --from-db (--contract <path> | --contract-sha <sha>) [--base-sha <sha>] [--task-id <id>] [--format human|json]
-  trammel promote --contract <path> (--diff <file|-> | --branch <ref> | --run-id <id>) [--repo <dir>] [--target-branch <branch>] [--expect-base-sha <sha>] [--expect-contract-sha <sha>] [--db <host-sqlite>] [--mode apply|commit|ff-merge] [--commit-message <msg>] [--disclosure opaque|summary|full] [--sandbox local|docker|openshell] [--dry-run] [--format human|json]
+  trammel promote --contract <path> (--diff <file|-> | --branch <ref> | --run-id <id>) [--repo <dir>] [--target-branch <branch>] [--expect-base-sha <sha>] [--expect-contract-sha <sha>] [--db <host-sqlite>] [--mode apply|commit|ff-merge] [--commit-message <msg>] [--disclosure opaque|summary|ladder|full] [--task-id <id>] [--max-held-out-queries <N>] [--audit-log <host-path>] [--sandbox local|docker|openshell] [--dry-run] [--format human|json]
+  trammel escalate --contract <path> --reason <spec_conflict|insufficient_spec|env_defect> --evidence-file <path> --out <host-escalations.jsonl> [--repo <dir>] [--base <ref>] [--task-id <id>] [--model <m>] [--harness <h>] [--format human|json]
   trammel mcp serve --readonly --contract <path> [--db <host-sqlite>] [--repo <dir>] [--transport stdio]
   trammel blind-diff --repo <dir> --base <ref> --out <dir> --manifest <host-manifest.json> [--seed N] <cond:rep:ref_or_diff> ...
   trammel score --spec <prereg.json> --manifest <host-manifest.json> --results <graded.json> [--format human|json]

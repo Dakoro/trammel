@@ -26,10 +26,11 @@ const (
 	StatusRejected = "REJECTED"
 	StatusError    = "ERROR"
 
-	ReasonTOCTOUMismatch = "promote.toctou_mismatch"
-	ReasonTOCTOUDrift    = "promote.toctou_drift"
-	ReasonDBRecordFailed = "promote.db_record_failed"
-	ReasonRollbackFailed = "promote.rollback_failed"
+	ReasonTOCTOUMismatch    = "promote.toctou_mismatch"
+	ReasonTOCTOUDrift       = "promote.toctou_drift"
+	ReasonDBRecordFailed    = "promote.db_record_failed"
+	ReasonRollbackFailed    = "promote.rollback_failed"
+	ReasonReconcileConflict = "promote.reconcile_conflict"
 
 	ExitPass  = 0
 	ExitFail  = 1
@@ -37,12 +38,19 @@ const (
 )
 
 type promoteTestHooks struct {
-	afterLockAcquired     func(ctx context.Context) error
-	beforeRecordPromotion func(ctx context.Context, rec store.PromotionRecord) error
+	afterLockAcquired      func(ctx context.Context) error
+	afterIntentBeforeGit   func(ctx context.Context) error
+	afterGitBeforeFinalize func(ctx context.Context) error
+	beforeRecordPromotion  func(ctx context.Context, rec store.PromotionRecord) error
 }
 
 // VerifyFunc executes a fresh --stage final verification pinned to (baseSHA, rawDiff).
 type VerifyFunc func(ctx context.Context, c *contract.Contract, rawDiff []byte, baseSHA, disclosure string) (report.Verdict, error)
+
+// VerifyWithContextFunc executes a fresh --stage final verification with store,
+// task provenance, held-out query budget, ladder disclosure, and audit-log hooks.
+// It returns (fullVerdict, publicVerdict, err).
+type VerifyWithContextFunc func(ctx context.Context, c *contract.Contract, rawDiff []byte, baseSHA, disclosure string, st *store.Store, taskID string, maxQueries int, auditLog string) (report.Verdict, report.Verdict, error)
 
 // Options configures an atomic anti-TOCTOU promotion operation.
 type Options struct {
@@ -58,10 +66,14 @@ type Options struct {
 	Mode              string
 	CommitMessage     string
 	Disclosure        string
+	TaskID            string
+	MaxHeldOutQueries int
+	AuditLog          string
 	DryRun            bool
 	Stdin             io.Reader
 
-	Verify VerifyFunc
+	Verify            VerifyFunc
+	VerifyWithContext VerifyWithContextFunc
 
 	// TestHookAfterVerify is an optional test-only hook executed after fresh
 	// verification passes and before acquiring the exclusive repository lock.
@@ -146,11 +158,14 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 	if strings.TrimSpace(opts.ContractPath) == "" {
 		return makeError(res, "", "--contract is required")
 	}
-	if opts.Verify == nil {
+	if opts.Verify == nil && opts.VerifyWithContext == nil {
 		return makeError(res, "", "internal error: verify function is required")
 	}
 	if opts.Disclosure != "" && !contract.ValidDisclosure(opts.Disclosure) {
-		return makeError(res, "", fmt.Sprintf("--disclosure must be opaque, summary, or full (got %q)", opts.Disclosure))
+		return makeError(res, "", fmt.Sprintf("--disclosure must be opaque, summary, ladder, or full (got %q)", opts.Disclosure))
+	}
+	if opts.MaxHeldOutQueries < 0 {
+		return makeError(res, "", fmt.Sprintf("--max-held-out-queries cannot be negative (got %d)", opts.MaxHeldOutQueries))
 	}
 
 	sources := 0
@@ -184,6 +199,17 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 	res.ContractName = c.Name
 	res.ContractSHA256 = c.SHA256
 
+	if opts.AuditLog != "" {
+		canonAudit, err := contract.CanonicalPath(opts.AuditLog)
+		if err != nil {
+			return makeError(res, "", fmt.Sprintf("resolve --audit-log: %v", err))
+		}
+		if contract.IsPathWithin(c.CanonicalRepo, canonAudit) {
+			return makeError(res, "", fmt.Sprintf("security violation: --audit-log (%q) must reside outside repo (%q)", opts.AuditLog, c.CanonicalRepo))
+		}
+	}
+
+	lockDir := filepath.Join(os.TempDir(), "trammel-locks")
 	if opts.DBPath != "" {
 		canonDB, err := contract.CanonicalPath(opts.DBPath)
 		if err != nil {
@@ -191,6 +217,47 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 		}
 		if contract.IsPathWithin(c.CanonicalRepo, canonDB) {
 			return makeError(res, "", fmt.Sprintf("security violation: --db (%q) must reside outside repo (%q)", opts.DBPath, c.CanonicalRepo))
+		}
+		absDB, err := filepath.Abs(opts.DBPath)
+		if err != nil {
+			return makeError(res, "", fmt.Sprintf("resolve --db dir for lock: %v", err))
+		}
+		lockDir = filepath.Dir(absDB)
+	}
+
+	var st *store.Store
+	if opts.DBPath != "" {
+		st, err = store.Open(opts.DBPath)
+		if err != nil {
+			return makeError(res, "", fmt.Sprintf("open --db: %v", err))
+		}
+		defer func() {
+			_ = st.Close()
+		}()
+
+		// Reconcile any orphaned IN_FLIGHT or unresolved CONFLICT_MANUAL rows
+		// for this repository under lock before precheck inspects repo cleanliness.
+		inFlight, err := st.ListInFlightPromotions(c.CanonicalRepo)
+		if err != nil {
+			return makeError(res, "", fmt.Sprintf("inspect in-flight promotions: %v", err))
+		}
+		conflicts, err := st.ListConflictManualPromotions(c.CanonicalRepo)
+		if err != nil {
+			return makeError(res, "", fmt.Sprintf("inspect conflict promotions: %v", err))
+		}
+		if len(inFlight) > 0 || len(conflicts) > 0 {
+			preUnlock, err := acquireRepoLock(ctx, lockDir, c.CanonicalRepo)
+			if err != nil {
+				return makeError(res, "", err.Error())
+			}
+			_, recErr := ReconcileRepo(ctx, st, c.CanonicalRepo)
+			_ = preUnlock()
+			if recErr != nil {
+				if IsReconcileConflict(recErr) {
+					return makeError(res, ReasonReconcileConflict, recErr.Error())
+				}
+				return makeError(res, "", fmt.Sprintf("reconcile in-flight promotions: %v", recErr))
+			}
 		}
 	}
 
@@ -223,16 +290,7 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 			fmt.Sprintf("contract_sha256 is %s, expected --expect-contract-sha %s", c.SHA256, opts.ExpectContractSHA))
 	}
 
-	var st *store.Store
-	if opts.DBPath != "" {
-		st, err = store.Open(opts.DBPath)
-		if err != nil {
-			return makeError(res, "", fmt.Sprintf("open --db: %v", err))
-		}
-		defer func() {
-			_ = st.Close()
-		}()
-	}
+	effectiveTaskID := strings.TrimSpace(opts.TaskID)
 
 	// Resolve and pin candidate diff (and branchSHA for ff-merge) in memory.
 	var rawDiff []byte
@@ -288,6 +346,21 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 		if gotHash := report.DiffSHA256(rawDiff); gotHash != rec.DiffSHA256 {
 			return makeError(res, "", fmt.Sprintf("stored diff integrity mismatch for run %q: expected %s, got %s", opts.RunID, rec.DiffSHA256, gotHash))
 		}
+		if effectiveTaskID == "" && strings.TrimSpace(rec.TaskID) != "" {
+			effectiveTaskID = strings.TrimSpace(rec.TaskID)
+		}
+	}
+
+	// Enforce held_out query budget prerequisites fail-closed before running verify.
+	effectiveQueryLimit := c.Gates.HeldOut.MaxQueriesPerTask
+	if opts.MaxHeldOutQueries > 0 {
+		effectiveQueryLimit = opts.MaxHeldOutQueries
+	}
+	if effectiveQueryLimit > 0 && c.Gates.HeldOut.IsConfigured() {
+		if st == nil || effectiveTaskID == "" {
+			return makeError(res, "held_out.budget_requires_db_and_task_id",
+				"held_out query budget is active; both --db and --task-id are required")
+		}
 	}
 
 	diffSHA256 := report.DiffSHA256(rawDiff)
@@ -306,6 +379,8 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 			Mode:           opts.Mode,
 			RunID:          res.RunID,
 			Status:         status,
+			PID:            os.Getpid(),
+			RepoPath:       c.CanonicalRepo,
 		}
 		if opts.testHooks != nil && opts.testHooks.beforeRecordPromotion != nil {
 			if herr := opts.testHooks.beforeRecordPromotion(ctx, rec); herr != nil {
@@ -332,12 +407,22 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 		disclosure = contract.DisclosureSummary
 	}
 
-	fullVerdict, execErr := opts.Verify(ctx, c, rawDiff, baseSHA, disclosure)
-	publicVerdict := report.ApplyDisclosure(fullVerdict, disclosure)
+	var fullVerdict, publicVerdict report.Verdict
+	var execErr error
+	if opts.VerifyWithContext != nil {
+		fullVerdict, publicVerdict, execErr = opts.VerifyWithContext(ctx, c, rawDiff, baseSHA, disclosure, st, effectiveTaskID, opts.MaxHeldOutQueries, opts.AuditLog)
+	} else {
+		fullVerdict, execErr = opts.Verify(ctx, c, rawDiff, baseSHA, disclosure)
+		publicVerdict = report.ApplyDisclosureWithOptions(fullVerdict, disclosure, report.DisclosureOptions{
+			HeldOutRuleAliases: c.Gates.HeldOut.RuleAliases(),
+		})
+	}
 	res.Verdict = &publicVerdict
 
 	if st != nil {
-		freshRunID, err := st.RecordCommandRun("promote", fullVerdict, publicVerdict, store.Provenance{})
+		freshRunID, err := st.RecordCommandRun("promote", fullVerdict, publicVerdict, store.Provenance{
+			TaskID: effectiveTaskID,
+		})
 		if err != nil {
 			return makeError(res, "", fmt.Sprintf("record promote verify run in --db: %v", err))
 		}
@@ -352,6 +437,9 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 		errMsg := publicVerdict.Error
 		if errMsg == "" && execErr != nil {
 			errMsg = execErr.Error()
+		}
+		if fullVerdict.Reason != "" {
+			return makeError(res, fullVerdict.Reason, errMsg)
 		}
 		return makeError(res, "", fmt.Sprintf("fresh verification error: %s", errMsg))
 	}
@@ -374,16 +462,7 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 		return makeError(res, "", fmt.Sprintf("promotion cancelled before lock: %v", err))
 	}
 
-	// 4. Exclusive cross-process lock & anti-TOCTOU re-verification.
-	lockDir := filepath.Join(os.TempDir(), "trammel-locks")
-	if opts.DBPath != "" {
-		absDB, err := filepath.Abs(opts.DBPath)
-		if err != nil {
-			return makeError(res, "", fmt.Sprintf("resolve --db dir for lock: %v", err))
-		}
-		lockDir = filepath.Dir(absDB)
-	}
-
+	// 4. Exclusive cross-process lock, crash reconciliation & anti-TOCTOU re-verification.
 	unlock, err := acquireRepoLock(ctx, lockDir, c.CanonicalRepo)
 	if err != nil {
 		recordPromoBestEffort(store.PromotionStatusError, "")
@@ -403,6 +482,16 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 	if err := ctx.Err(); err != nil {
 		recordPromoBestEffort(store.PromotionStatusError, "")
 		return makeError(res, "", fmt.Sprintf("promotion cancelled under lock: %v", err))
+	}
+
+	// Idempotent reconciliation of any orphaned IN_FLIGHT promotion rows under exclusive Flock.
+	if st != nil {
+		if _, recErr := ReconcileRepo(ctx, st, c.CanonicalRepo); recErr != nil {
+			if IsReconcileConflict(recErr) {
+				return makeError(res, ReasonReconcileConflict, recErr.Error())
+			}
+			return makeError(res, "", fmt.Sprintf("reconcile in-flight promotions under lock: %v", recErr))
+		}
 	}
 
 	// Re-check HEAD, target branch, repo cleanliness, and full contract + held_out tree under lock.
@@ -446,7 +535,7 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 			fmt.Sprintf("contract or held_out tree changed during verification (%s -> %s)", c.SHA256, reloaded.SHA256))
 	}
 
-	// 5. Atomic application, rollback & recording (under lock).
+	// 5. Write-Ahead Intent, atomic Git mutation, rollback & finalization (under lock).
 	if opts.DryRun {
 		if err := recordPromo(store.PromotionStatusReady, ""); err != nil {
 			return makeError(res, ReasonDBRecordFailed, fmt.Sprintf("record dry-run promotion in --db failed: %v", err))
@@ -460,26 +549,100 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 		return makeError(res, "", fmt.Sprintf("promotion cancelled before apply: %v", err))
 	}
 
+	// Write-Ahead Intent: durably insert IN_FLIGHT before invoking Git.
+	var intentID string
+	if st != nil {
+		id, err := store.NewPromotionID()
+		if err != nil {
+			return makeError(res, ReasonDBRecordFailed, fmt.Sprintf("generate promotion intent id: %v", err))
+		}
+		intentRec := store.PromotionRecord{
+			ID:             id,
+			ContractName:   c.Name,
+			ContractSHA256: c.SHA256,
+			BaseSHA:        baseSHA,
+			DiffSHA256:     diffSHA256,
+			Mode:           opts.Mode,
+			RunID:          res.RunID,
+			Status:         store.PromotionStatusInFlight,
+			PID:            os.Getpid(),
+			StartedAt:      time.Now().UTC().Format(time.RFC3339),
+			RepoPath:       c.CanonicalRepo,
+		}
+		if err := st.BeginPromotionIntent(intentRec); err != nil {
+			return makeError(res, ReasonDBRecordFailed, fmt.Sprintf("begin promotion intent in --db failed: %v", err))
+		}
+		intentID = id
+		res.PromotionID = id
+	}
+
+	if opts.testHooks != nil && opts.testHooks.afterIntentBeforeGit != nil {
+		if err := opts.testHooks.afterIntentBeforeGit(ctx); err != nil {
+			if st != nil && intentID != "" {
+				_ = st.FinalizePromotion(intentID, store.PromotionStatusError, "", "")
+			}
+			return makeError(res, "", fmt.Sprintf("after-intent hook error: %v", err))
+		}
+	}
+
+	finalizeIntent := func(status, newSHA string) error {
+		if st == nil {
+			return nil
+		}
+		now := time.Now().UTC().Format(time.RFC3339)
+		rec := store.PromotionRecord{
+			ID:             intentID,
+			PromotedAt:     now,
+			ContractName:   c.Name,
+			ContractSHA256: c.SHA256,
+			BaseSHA:        baseSHA,
+			NewSHA:         newSHA,
+			DiffSHA256:     diffSHA256,
+			Mode:           opts.Mode,
+			RunID:          res.RunID,
+			Status:         status,
+			PID:            os.Getpid(),
+			RepoPath:       c.CanonicalRepo,
+		}
+		if opts.testHooks != nil && opts.testHooks.beforeRecordPromotion != nil {
+			if herr := opts.testHooks.beforeRecordPromotion(ctx, rec); herr != nil {
+				return herr
+			}
+		}
+		return st.FinalizePromotion(intentID, status, newSHA, now)
+	}
+	finalizeIntentBestEffort := func(status, newSHA string) {
+		if st != nil && intentID != "" {
+			_ = st.FinalizePromotion(intentID, status, newSHA, time.Now().UTC().Format(time.RFC3339))
+		}
+	}
+
 	switch opts.Mode {
 	case ModeApply:
 		if err := gitwt.ApplyDiffToRepo(ctx, c.CanonicalRepo, rawDiff, false); err != nil {
-			recordPromoBestEffort(store.PromotionStatusError, "")
+			finalizeIntentBestEffort(store.PromotionStatusError, "")
 			return makeError(res, "", err.Error())
 		}
 		res.NewSHA = ""
-		if err := recordPromo(store.PromotionStatusPromoted, ""); err != nil {
+		if opts.testHooks != nil && opts.testHooks.afterGitBeforeFinalize != nil {
+			if err := opts.testHooks.afterGitBeforeFinalize(ctx); err != nil {
+				return makeError(res, "", fmt.Sprintf("after-git hook error: %v", err))
+			}
+		}
+		if err := finalizeIntent(store.PromotionStatusPromoted, ""); err != nil {
 			rbCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			rbErr := rollbackAppliedWorkingTree(rbCtx, c.CanonicalRepo, baseSHA, rawDiff)
 			cancel()
 			if rbErr != nil {
-				return makeError(res, ReasonRollbackFailed, fmt.Sprintf("record promotion in --db failed (%v) and working tree rollback failed: %v", err, rbErr))
+				return makeError(res, ReasonRollbackFailed, fmt.Sprintf("finalize promotion in --db failed (%v) and working tree rollback failed: %v", err, rbErr))
 			}
-			return makeError(res, ReasonDBRecordFailed, fmt.Sprintf("record promotion in --db failed (%v); rolled back working tree cleanly to %s", err, baseSHA))
+			finalizeIntentBestEffort(store.PromotionStatusError, "")
+			return makeError(res, ReasonDBRecordFailed, fmt.Sprintf("finalize promotion in --db failed (%v); rolled back working tree cleanly to %s", err, baseSHA))
 		}
 
 	case ModeCommit:
 		if err := gitwt.ApplyDiffToRepo(ctx, c.CanonicalRepo, rawDiff, true); err != nil {
-			recordPromoBestEffort(store.PromotionStatusError, "")
+			finalizeIntentBestEffort(store.PromotionStatusError, "")
 			return makeError(res, "", err.Error())
 		}
 		msg := BuildCommitMessage(opts.CommitMessage, c.Name, c.SHA256, baseSHA, diffSHA256)
@@ -488,40 +651,52 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 			rbCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			rbErr := gitwt.ResetHard(rbCtx, c.CanonicalRepo, baseSHA)
 			cancel()
-			recordPromoBestEffort(store.PromotionStatusError, "")
 			if rbErr != nil {
 				return makeError(res, ReasonRollbackFailed, fmt.Sprintf("%v (rollback reset --hard %s also failed: %v)", err, baseSHA, rbErr))
 			}
+			finalizeIntentBestEffort(store.PromotionStatusError, "")
 			return makeError(res, "", fmt.Sprintf("%v (rolled back cleanly to %s)", err, baseSHA))
 		}
 		res.NewSHA = newSHA
-		if err := recordPromo(store.PromotionStatusPromoted, newSHA); err != nil {
+		if opts.testHooks != nil && opts.testHooks.afterGitBeforeFinalize != nil {
+			if err := opts.testHooks.afterGitBeforeFinalize(ctx); err != nil {
+				return makeError(res, "", fmt.Sprintf("after-git hook error: %v", err))
+			}
+		}
+		if err := finalizeIntent(store.PromotionStatusPromoted, newSHA); err != nil {
 			rbCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			rbErr := gitwt.ResetHard(rbCtx, c.CanonicalRepo, baseSHA)
 			cancel()
 			if rbErr != nil {
-				return makeError(res, ReasonRollbackFailed, fmt.Sprintf("record promotion in --db failed (%v) and rollback reset --hard %s also failed: %v", err, baseSHA, rbErr))
+				return makeError(res, ReasonRollbackFailed, fmt.Sprintf("finalize promotion in --db failed (%v) and rollback reset --hard %s also failed: %v", err, baseSHA, rbErr))
 			}
+			finalizeIntentBestEffort(store.PromotionStatusError, "")
 			res.NewSHA = ""
-			return makeError(res, ReasonDBRecordFailed, fmt.Sprintf("record promotion in --db failed (%v); rolled back cleanly to %s", err, baseSHA))
+			return makeError(res, ReasonDBRecordFailed, fmt.Sprintf("finalize promotion in --db failed (%v); rolled back cleanly to %s", err, baseSHA))
 		}
 
 	case ModeFFMerge:
 		newSHA, err := gitwt.FastForwardMerge(ctx, c.CanonicalRepo, branchSHA)
 		if err != nil {
-			recordPromoBestEffort(store.PromotionStatusError, "")
+			finalizeIntentBestEffort(store.PromotionStatusError, "")
 			return makeError(res, "", err.Error())
 		}
 		res.NewSHA = newSHA
-		if err := recordPromo(store.PromotionStatusPromoted, newSHA); err != nil {
+		if opts.testHooks != nil && opts.testHooks.afterGitBeforeFinalize != nil {
+			if err := opts.testHooks.afterGitBeforeFinalize(ctx); err != nil {
+				return makeError(res, "", fmt.Sprintf("after-git hook error: %v", err))
+			}
+		}
+		if err := finalizeIntent(store.PromotionStatusPromoted, newSHA); err != nil {
 			rbCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			rbErr := gitwt.ResetHard(rbCtx, c.CanonicalRepo, baseSHA)
 			cancel()
 			if rbErr != nil {
-				return makeError(res, ReasonRollbackFailed, fmt.Sprintf("record promotion in --db failed (%v) and rollback reset --hard %s also failed: %v", err, baseSHA, rbErr))
+				return makeError(res, ReasonRollbackFailed, fmt.Sprintf("finalize promotion in --db failed (%v) and rollback reset --hard %s also failed: %v", err, baseSHA, rbErr))
 			}
+			finalizeIntentBestEffort(store.PromotionStatusError, "")
 			res.NewSHA = ""
-			return makeError(res, ReasonDBRecordFailed, fmt.Sprintf("record promotion in --db failed (%v); rolled back cleanly to %s", err, baseSHA))
+			return makeError(res, ReasonDBRecordFailed, fmt.Sprintf("finalize promotion in --db failed (%v); rolled back cleanly to %s", err, baseSHA))
 		}
 	}
 

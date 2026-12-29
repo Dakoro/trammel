@@ -405,8 +405,8 @@ func TestPromoteDBRecordFailureRollback(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, err := rawDB.Exec(`
-CREATE TRIGGER fail_promoted_insert
-BEFORE INSERT ON promotions
+CREATE TRIGGER fail_promoted_finalize
+BEFORE UPDATE ON promotions
 WHEN NEW.status = 'PROMOTED'
 BEGIN
     SELECT RAISE(ABORT, 'simulated sqlite write failure');

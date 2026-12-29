@@ -20,14 +20,35 @@ import (
 )
 
 const (
-	currentSchemaVersion = 2
+	currentSchemaVersion = 3
 	maxCounterexampleLen = 1024
 
-	PromotionStatusPromoted = "PROMOTED"
-	PromotionStatusReady    = "READY"
-	PromotionStatusRejected = "REJECTED"
-	PromotionStatusError    = "ERROR"
+	PromotionStatusInFlight            = "IN_FLIGHT"
+	PromotionStatusPromoted            = "PROMOTED"
+	PromotionStatusCommittedReconciled = "COMMITTED_RECONCILED"
+	PromotionStatusAbortedCrash        = "ABORTED_CRASH"
+	PromotionStatusConflictManual      = "CONFLICT_MANUAL"
+	PromotionStatusReady               = "READY"
+	PromotionStatusRejected            = "REJECTED"
+	PromotionStatusError               = "ERROR"
 )
+
+// ValidPromotionStatus reports whether s is a valid status for the promotions table.
+func ValidPromotionStatus(s string) bool {
+	switch s {
+	case PromotionStatusInFlight,
+		PromotionStatusPromoted,
+		PromotionStatusCommittedReconciled,
+		PromotionStatusAbortedCrash,
+		PromotionStatusConflictManual,
+		PromotionStatusReady,
+		PromotionStatusRejected,
+		PromotionStatusError:
+		return true
+	default:
+		return false
+	}
+}
 
 // Store manages the host-side SQLite database for runs, run_diffs, promotions,
 // dead-ends, and baseline cache.
@@ -49,6 +70,24 @@ type PromotionRecord struct {
 	Mode           string `json:"mode"`
 	RunID          string `json:"run_id"`
 	Status         string `json:"status"`
+	PID            int    `json:"pid,omitempty"`
+	StartedAt      string `json:"started_at,omitempty"`
+	ReconciledAt   string `json:"reconciled_at,omitempty"`
+	RepoPath       string `json:"repo_path,omitempty"`
+}
+
+// HeldOutQuery corresponds to one row in the `held_out_queries` table.
+type HeldOutQuery struct {
+	ID             int64  `json:"id"`
+	QueriedAt      string `json:"queried_at"`
+	ContractSHA256 string `json:"contract_sha256"`
+	BaseSHA        string `json:"base_sha"`
+	TaskID         string `json:"task_id"`
+	DiffSHA256     string `json:"diff_sha256"`
+	FilesJSON      string `json:"files_json"`
+	NetLOC         int    `json:"net_loc"`
+	VerdictStatus  string `json:"verdict_status"`
+	Disclosure     string `json:"disclosure"`
 }
 
 // Provenance holds optional caller metadata associated with a verification run.
@@ -152,6 +191,14 @@ func Open(dbPath string) (*Store, error) {
 	if err := ensureWALMode(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("apply PRAGMA journal_mode=WAL;: %w", err)
+	}
+	if _, err := db.Exec("PRAGMA synchronous = FULL;"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("apply PRAGMA synchronous=FULL;: %w", err)
+	}
+	if err := applyPlatformDurability(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("apply platform durability pragmas: %w", err)
 	}
 	if _, err := db.Exec("PRAGMA foreign_keys=ON;"); err != nil {
 		_ = db.Close()
@@ -449,11 +496,99 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		}
 	}
 
+	if curVersion < 3 {
+		promoCols, err := s.tableColumns("promotions")
+		if err != nil {
+			return fmt.Errorf("inspect promotions columns for v3: %w", err)
+		}
+		alterCols := []struct {
+			name string
+			ddl  string
+		}{
+			{"pid", "ALTER TABLE promotions ADD COLUMN pid INTEGER NOT NULL DEFAULT 0;"},
+			{"started_at", "ALTER TABLE promotions ADD COLUMN started_at TEXT NOT NULL DEFAULT '';"},
+			{"reconciled_at", "ALTER TABLE promotions ADD COLUMN reconciled_at TEXT NOT NULL DEFAULT '';"},
+			{"repo_path", "ALTER TABLE promotions ADD COLUMN repo_path TEXT NOT NULL DEFAULT '';"},
+		}
+		for _, col := range alterCols {
+			if !promoCols[col.name] {
+				if _, err := s.db.Exec(col.ddl); err != nil {
+					return fmt.Errorf("apply migration v3 add promotions.%s: %w", col.name, err)
+				}
+			}
+		}
+
+		stmts := []string{
+			`CREATE INDEX IF NOT EXISTS idx_promotions_status_repo ON promotions(status, repo_path);`,
+			`CREATE TABLE IF NOT EXISTS held_out_queries (
+				id INTEGER PRIMARY KEY AUTOINCREMENT,
+				queried_at TEXT NOT NULL,
+				contract_sha256 TEXT NOT NULL,
+				base_sha TEXT NOT NULL,
+				task_id TEXT NOT NULL,
+				diff_sha256 TEXT NOT NULL,
+				files_json TEXT NOT NULL,
+				net_loc INTEGER NOT NULL,
+				verdict_status TEXT NOT NULL,
+				disclosure TEXT NOT NULL
+			);`,
+			`CREATE INDEX IF NOT EXISTS idx_held_out_queries_lookup ON held_out_queries(contract_sha256, base_sha, task_id, queried_at);`,
+			`CREATE TABLE IF NOT EXISTS metric_high_water (
+				contract_sha256 TEXT NOT NULL,
+				base_sha TEXT NOT NULL,
+				task_id TEXT NOT NULL,
+				metric_id TEXT NOT NULL,
+				best_value REAL NOT NULL,
+				updated_at TEXT NOT NULL,
+				PRIMARY KEY (contract_sha256, base_sha, task_id, metric_id)
+			);`,
+		}
+		for _, stmt := range stmts {
+			if _, err := s.db.Exec(stmt); err != nil {
+				return fmt.Errorf("apply migration v3: %w", err)
+			}
+		}
+		if _, err := s.db.Exec(
+			"INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+			3, time.Now().UTC().Format(time.RFC3339),
+		); err != nil {
+			return fmt.Errorf("record migration v3: %w", err)
+		}
+	}
+
 	if _, err := s.db.Exec("COMMIT;"); err != nil {
 		return fmt.Errorf("commit migrations: %w", err)
 	}
 	committed = true
 	return nil
+}
+
+func (s *Store) tableColumns(table string) (map[string]bool, error) {
+	rows, err := s.db.Query("PRAGMA table_info(" + table + ");")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); err != nil {
+			return nil, err
+		}
+		cols[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return cols, nil
 }
 
 // RecordRun inserts a run record into the `runs` table and returns its ID.
@@ -702,7 +837,7 @@ func BuildDeadEndFromVerdict(publicVerdict report.Verdict, prov Provenance) (Dea
 		// Strict held_out isolation: never record raw stdout/stderr/commands.
 		// Under opaque disclosure, rule_id is also empty and summary is generic.
 		switch publicVerdict.Disclosure {
-		case contract.DisclosureOpaque:
+		case contract.DisclosureOpaque, contract.DisclosureLadder:
 			ruleID = ""
 			summary = "held-out verification failed"
 		case contract.DisclosureSummary:
@@ -1006,6 +1141,154 @@ func (s *Store) GetRunDiff(diffSHA256 string) ([]byte, bool, error) {
 	return content, true, nil
 }
 
+// NewPromotionID generates a new UUIDv4 identifier for a promotion intent.
+func NewPromotionID() (string, error) {
+	return newUUIDv4()
+}
+
+// BeginPromotionIntent inserts an IN_FLIGHT write-ahead intent row into `promotions`
+// before any Git repository mutation takes place.
+func (s *Store) BeginPromotionIntent(rec PromotionRecord) error {
+	if strings.TrimSpace(rec.ID) == "" {
+		return fmt.Errorf("promotion intent id is required")
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	if rec.StartedAt == "" {
+		rec.StartedAt = now
+	}
+	if rec.PromotedAt == "" {
+		rec.PromotedAt = rec.StartedAt
+	}
+	rec.Status = PromotionStatusInFlight
+
+	_, err := s.db.Exec(`
+INSERT INTO promotions (
+	id, promoted_at, contract_name, contract_sha256,
+	base_sha, new_sha, diff_sha256, mode, run_id, status,
+	pid, started_at, reconciled_at, repo_path
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ID, rec.PromotedAt, rec.ContractName, rec.ContractSHA256,
+		rec.BaseSHA, "", rec.DiffSHA256, rec.Mode, rec.RunID, rec.Status,
+		rec.PID, rec.StartedAt, "", rec.RepoPath,
+	)
+	if err != nil {
+		return fmt.Errorf("begin promotion intent %q: %w", rec.ID, err)
+	}
+	return nil
+}
+
+// FinalizePromotion transitions a promotion row (typically IN_FLIGHT) to its
+// terminal status with resulting newSHA and promotedAt timestamp.
+func (s *Store) FinalizePromotion(id, status, newSHA, promotedAt string) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("promotion id is required")
+	}
+	if !ValidPromotionStatus(status) {
+		return fmt.Errorf("invalid promotion status %q", status)
+	}
+	if promotedAt == "" {
+		promotedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	res, err := s.db.Exec(`
+UPDATE promotions
+SET status = ?, new_sha = ?, promoted_at = ?
+WHERE id = ?`,
+		status, newSHA, promotedAt, id,
+	)
+	if err != nil {
+		return fmt.Errorf("finalize promotion %q: %w", id, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("finalize promotion %q rows affected: %w", id, err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("promotion %q not found for finalization", id)
+	}
+	return nil
+}
+
+// ListInFlightPromotions returns all IN_FLIGHT promotion rows (optionally filtered
+// by canonical repoPath; if repoPath == "", returns all IN_FLIGHT rows).
+func (s *Store) ListInFlightPromotions(repoPath string) ([]PromotionRecord, error) {
+	return s.listPromotionsByStatus(PromotionStatusInFlight, repoPath)
+}
+
+// ListConflictManualPromotions returns all CONFLICT_MANUAL promotion rows
+// (optionally filtered by canonical repoPath; if repoPath == "", returns all).
+func (s *Store) ListConflictManualPromotions(repoPath string) ([]PromotionRecord, error) {
+	return s.listPromotionsByStatus(PromotionStatusConflictManual, repoPath)
+}
+
+func (s *Store) listPromotionsByStatus(status, repoPath string) ([]PromotionRecord, error) {
+	query := `
+SELECT id, promoted_at, contract_name, contract_sha256,
+       base_sha, new_sha, diff_sha256, mode, run_id, status,
+       pid, started_at, reconciled_at, repo_path
+FROM promotions
+WHERE status = ?`
+	args := []any{status}
+	if repoPath != "" {
+		query += " AND repo_path = ?"
+		args = append(args, repoPath)
+	}
+	query += " ORDER BY started_at ASC, rowid ASC"
+
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list %s promotions: %w", status, err)
+	}
+	defer rows.Close()
+
+	out := make([]PromotionRecord, 0)
+	for rows.Next() {
+		var rec PromotionRecord
+		if err := rows.Scan(
+			&rec.ID, &rec.PromotedAt, &rec.ContractName, &rec.ContractSHA256,
+			&rec.BaseSHA, &rec.NewSHA, &rec.DiffSHA256, &rec.Mode, &rec.RunID, &rec.Status,
+			&rec.PID, &rec.StartedAt, &rec.ReconciledAt, &rec.RepoPath,
+		); err != nil {
+			return nil, fmt.Errorf("scan %s promotion: %w", status, err)
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate %s promotions: %w", status, err)
+	}
+	return out, nil
+}
+
+// ReconcilePromotion resolves an orphaned IN_FLIGHT promotion row with a
+// reconciliation status, optional newSHA, and reconciledAt timestamp.
+func (s *Store) ReconcilePromotion(id, status, newSHA, reconciledAt string) error {
+	if strings.TrimSpace(id) == "" {
+		return fmt.Errorf("promotion id is required")
+	}
+	if !ValidPromotionStatus(status) {
+		return fmt.Errorf("invalid promotion status %q", status)
+	}
+	if reconciledAt == "" {
+		reconciledAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	res, err := s.db.Exec(`
+UPDATE promotions
+SET status = ?, new_sha = ?, reconciled_at = ?
+WHERE id = ?`,
+		status, newSHA, reconciledAt, id,
+	)
+	if err != nil {
+		return fmt.Errorf("reconcile promotion %q: %w", id, err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("reconcile promotion %q rows affected: %w", id, err)
+	}
+	if affected == 0 {
+		return fmt.Errorf("promotion %q not found for reconciliation", id)
+	}
+	return nil
+}
+
 // RecordPromotion inserts a promotion outcome into `promotions` and returns its ID.
 func (s *Store) RecordPromotion(rec PromotionRecord) (string, error) {
 	if rec.ID == "" {
@@ -1018,14 +1301,19 @@ func (s *Store) RecordPromotion(rec PromotionRecord) (string, error) {
 	if rec.PromotedAt == "" {
 		rec.PromotedAt = time.Now().UTC().Format(time.RFC3339)
 	}
+	if rec.Status != "" && !ValidPromotionStatus(rec.Status) {
+		return "", fmt.Errorf("invalid promotion status %q", rec.Status)
+	}
 
 	_, err := s.db.Exec(`
 INSERT INTO promotions (
 	id, promoted_at, contract_name, contract_sha256,
-	base_sha, new_sha, diff_sha256, mode, run_id, status
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	base_sha, new_sha, diff_sha256, mode, run_id, status,
+	pid, started_at, reconciled_at, repo_path
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		rec.ID, rec.PromotedAt, rec.ContractName, rec.ContractSHA256,
 		rec.BaseSHA, rec.NewSHA, rec.DiffSHA256, rec.Mode, rec.RunID, rec.Status,
+		rec.PID, rec.StartedAt, rec.ReconciledAt, rec.RepoPath,
 	)
 	if err != nil {
 		return "", fmt.Errorf("insert promotion: %w", err)
@@ -1037,7 +1325,8 @@ INSERT INTO promotions (
 func (s *Store) ListPromotions(contractSHA string) ([]PromotionRecord, error) {
 	query := `
 SELECT id, promoted_at, contract_name, contract_sha256,
-       base_sha, new_sha, diff_sha256, mode, run_id, status
+       base_sha, new_sha, diff_sha256, mode, run_id, status,
+       pid, started_at, reconciled_at, repo_path
 FROM promotions`
 	var args []any
 	if contractSHA != "" {
@@ -1058,6 +1347,7 @@ FROM promotions`
 		if err := rows.Scan(
 			&rec.ID, &rec.PromotedAt, &rec.ContractName, &rec.ContractSHA256,
 			&rec.BaseSHA, &rec.NewSHA, &rec.DiffSHA256, &rec.Mode, &rec.RunID, &rec.Status,
+			&rec.PID, &rec.StartedAt, &rec.ReconciledAt, &rec.RepoPath,
 		); err != nil {
 			return nil, fmt.Errorf("scan promotion: %w", err)
 		}
@@ -1067,6 +1357,157 @@ FROM promotions`
 		return nil, fmt.Errorf("iterate promotions: %w", err)
 	}
 	return out, nil
+}
+
+// CountDistinctHeldOutQueries returns the number of distinct diff_sha256 values
+// evaluated against held_out for (contractSHA, baseSHA, taskID).
+func (s *Store) CountDistinctHeldOutQueries(contractSHA, baseSHA, taskID string) (int, error) {
+	var count int
+	err := s.db.QueryRow(`
+SELECT COUNT(DISTINCT diff_sha256)
+FROM held_out_queries
+WHERE contract_sha256 = ? AND base_sha = ? AND task_id = ?`,
+		contractSHA, baseSHA, taskID,
+	).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("count distinct held_out queries: %w", err)
+	}
+	return count, nil
+}
+
+// HasHeldOutQueryDiff reports whether diffSHA has already been evaluated against
+// held_out for (contractSHA, baseSHA, taskID).
+func (s *Store) HasHeldOutQueryDiff(contractSHA, baseSHA, taskID, diffSHA string) (bool, error) {
+	var exists int
+	err := s.db.QueryRow(`
+SELECT EXISTS(
+	SELECT 1 FROM held_out_queries
+	WHERE contract_sha256 = ? AND base_sha = ? AND task_id = ? AND diff_sha256 = ?
+)`,
+		contractSHA, baseSHA, taskID, diffSHA,
+	).Scan(&exists)
+	if err != nil {
+		return false, fmt.Errorf("check held_out query diff: %w", err)
+	}
+	return exists == 1, nil
+}
+
+// RecordHeldOutQuery persists a single held-out evaluation query record.
+func (s *Store) RecordHeldOutQuery(q HeldOutQuery) error {
+	if q.QueriedAt == "" {
+		q.QueriedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	if q.FilesJSON == "" {
+		q.FilesJSON = "[]"
+	}
+	_, err := s.db.Exec(`
+INSERT INTO held_out_queries (
+	queried_at, contract_sha256, base_sha, task_id,
+	diff_sha256, files_json, net_loc, verdict_status, disclosure
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		q.QueriedAt, q.ContractSHA256, q.BaseSHA, q.TaskID,
+		q.DiffSHA256, q.FilesJSON, q.NetLOC, q.VerdictStatus, q.Disclosure,
+	)
+	if err != nil {
+		return fmt.Errorf("insert held_out_query: %w", err)
+	}
+	return nil
+}
+
+// RecentDistinctHeldOutQueries returns up to limit most recent distinct-diff
+// held-out query entries for (contractSHA, baseSHA, taskID), ordered chronologically
+// from oldest to newest.
+func (s *Store) RecentDistinctHeldOutQueries(contractSHA, baseSHA, taskID string, limit int) ([]HeldOutQuery, error) {
+	if limit <= 0 {
+		limit = 5
+	}
+	rows, err := s.db.Query(`
+SELECT q.id, q.queried_at, q.contract_sha256, q.base_sha, q.task_id,
+       q.diff_sha256, q.files_json, q.net_loc, q.verdict_status, q.disclosure
+FROM held_out_queries q
+JOIN (
+	SELECT diff_sha256, MAX(id) AS max_id
+	FROM held_out_queries
+	WHERE contract_sha256 = ? AND base_sha = ? AND task_id = ?
+	GROUP BY diff_sha256
+) latest ON q.id = latest.max_id
+ORDER BY q.id DESC
+LIMIT ?`,
+		contractSHA, baseSHA, taskID, limit,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("list recent distinct held_out queries: %w", err)
+	}
+	defer rows.Close()
+
+	desc := make([]HeldOutQuery, 0, limit)
+	for rows.Next() {
+		var q HeldOutQuery
+		if err := rows.Scan(
+			&q.ID, &q.QueriedAt, &q.ContractSHA256, &q.BaseSHA, &q.TaskID,
+			&q.DiffSHA256, &q.FilesJSON, &q.NetLOC, &q.VerdictStatus, &q.Disclosure,
+		); err != nil {
+			return nil, fmt.Errorf("scan held_out_query: %w", err)
+		}
+		desc = append(desc, q)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate held_out_queries: %w", err)
+	}
+
+	// Reverse to chronological order (oldest -> newest).
+	for i, j := 0, len(desc)-1; i < j; i, j = i+1, j-1 {
+		desc[i], desc[j] = desc[j], desc[i]
+	}
+	return desc, nil
+}
+
+// GetMetricHighWaters returns all stored best metric values for (contractSHA, baseSHA, taskID).
+func (s *Store) GetMetricHighWaters(contractSHA, baseSHA, taskID string) (map[string]float64, error) {
+	rows, err := s.db.Query(`
+SELECT metric_id, best_value
+FROM metric_high_water
+WHERE contract_sha256 = ? AND base_sha = ? AND task_id = ?`,
+		contractSHA, baseSHA, taskID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query metric_high_water: %w", err)
+	}
+	defer rows.Close()
+
+	out := make(map[string]float64)
+	for rows.Next() {
+		var metricID string
+		var bestVal float64
+		if err := rows.Scan(&metricID, &bestVal); err != nil {
+			return nil, fmt.Errorf("scan metric_high_water: %w", err)
+		}
+		out[metricID] = bestVal
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate metric_high_water: %w", err)
+	}
+	return out, nil
+}
+
+// UpsertMetricHighWater inserts or updates the high-water mark for a metric.
+func (s *Store) UpsertMetricHighWater(contractSHA, baseSHA, taskID, metricID string, bestValue float64, updatedAt string) error {
+	if updatedAt == "" {
+		updatedAt = time.Now().UTC().Format(time.RFC3339)
+	}
+	_, err := s.db.Exec(`
+INSERT INTO metric_high_water (
+	contract_sha256, base_sha, task_id, metric_id, best_value, updated_at
+) VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(contract_sha256, base_sha, task_id, metric_id) DO UPDATE SET
+	best_value = excluded.best_value,
+	updated_at = excluded.updated_at`,
+		contractSHA, baseSHA, taskID, metricID, bestValue, updatedAt,
+	)
+	if err != nil {
+		return fmt.Errorf("upsert metric_high_water: %w", err)
+	}
+	return nil
 }
 
 // FormatDeadEndsMarkdown renders a sanitized markdown brief of dead-ends suitable

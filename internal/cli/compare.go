@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 
 	"github.com/dakoro/trammel/internal/compare"
@@ -51,7 +52,9 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	fs.Var(&candidates, "candidate", "candidate spec: label=<l>,model=<m>,harness=<h>,(diff=<path>|branch=<ref>)")
 	repoOverride := fs.String("repo", "", "override repo path from contract")
 	baseOverride := fs.String("base", "", "override base_ref from contract")
-	disclosureFlag := fs.String("disclosure", "", "held-out disclosure level: opaque|summary|full")
+	disclosureFlag := fs.String("disclosure", "", "held-out disclosure level: opaque|summary|ladder|full")
+	maxHeldOutQueries := fs.Int("max-held-out-queries", 0, "override maximum distinct held-out queries per task (>0)")
+	auditLog := fs.String("audit-log", "", "host-side JSONL audit log path")
 	sandboxFlag := fs.String("sandbox", "", "sandbox runner override: local|docker|openshell")
 	jobs := fs.Int("jobs", defaultCanaryJobs(), "maximum number of concurrent candidate workers")
 	format := fs.String("format", "human", "output format: human|json")
@@ -97,7 +100,10 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--jobs must be >= 1 (got %d)", *jobs))
 	}
 	if *disclosureFlag != "" && !contract.ValidDisclosure(*disclosureFlag) {
-		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--disclosure must be opaque, summary, or full (got %q)", *disclosureFlag))
+		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--disclosure must be opaque, summary, ladder, or full (got %q)", *disclosureFlag))
+	}
+	if *maxHeldOutQueries < 0 {
+		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--max-held-out-queries cannot be negative (got %d)", *maxHeldOutQueries))
 	}
 	if err := compare.ValidateCandidates(candidates.specs); err != nil {
 		return emitError(jsonMode, stdout, stderr, err.Error())
@@ -113,6 +119,21 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 
 	if err := validateHostPathOutsideRepo("--db", *dbPath, c.CanonicalRepo); err != nil {
 		return emitError(jsonMode, stdout, stderr, err.Error())
+	}
+	if *auditLog != "" {
+		if err := validateHostPathOutsideRepo("--audit-log", *auditLog, c.CanonicalRepo); err != nil {
+			return emitError(jsonMode, stdout, stderr, err.Error())
+		}
+	}
+
+	effectiveQueryLimit := c.Gates.HeldOut.MaxQueriesPerTask
+	if *maxHeldOutQueries > 0 {
+		effectiveQueryLimit = *maxHeldOutQueries
+	}
+	if effectiveQueryLimit > 0 && c.Gates.HeldOut.IsConfigured() && strings.TrimSpace(*taskID) == "" {
+		return emitErrorWithReason(jsonMode, stdout, stderr,
+			ReasonHeldOutBudgetRequiresDBAndTaskID,
+			"held_out query budget is active; both --db and --task-id are required")
 	}
 
 	execRunner, err := runner.NewForContract(ctx, c, *sandboxFlag)
@@ -163,6 +184,11 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 			fmt.Fprintf(stderr, "note: gates.hermeticity.forbid_host_paths is configured; forcing --jobs=1\n")
 		}
 	}
+	// Serialize candidate execution when stateful budget, probing detection, or
+	// ladder high-water tracking is active so SQLite state updates are deterministic.
+	if (effectiveQueryLimit > 0 || disclosure == contract.DisclosureLadder || (strings.TrimSpace(*taskID) != "" && c.Gates.HeldOut.IsConfigured())) && effectiveJobs > 1 {
+		effectiveJobs = 1
+	}
 	if effectiveJobs > len(candidates.specs) {
 		effectiveJobs = len(candidates.specs)
 	}
@@ -186,17 +212,20 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		go func() {
 			defer wg.Done()
 			for idx := range idxCh {
-				fullV, execErr := ExecuteVerify(ctx, VerifyOptions{
-					Contract:        c,
-					RawDiff:         rawDiffs[idx],
-					BaseSHA:         baseSHA,
-					Stage:           StageFinal,
-					Disclosure:      disclosure,
-					KeepGoing:       false,
-					SandboxOverride: *sandboxFlag,
-					Runner:          execRunner,
+				fullV, pubV, execErr := ExecuteVerifyWithPublic(ctx, VerifyOptions{
+					Contract:          c,
+					RawDiff:           rawDiffs[idx],
+					BaseSHA:           baseSHA,
+					Stage:             StageFinal,
+					Disclosure:        disclosure,
+					KeepGoing:         false,
+					AuditLog:          *auditLog,
+					SandboxOverride:   *sandboxFlag,
+					Runner:            execRunner,
+					Store:             st,
+					TaskID:            *taskID,
+					MaxHeldOutQueries: *maxHeldOutQueries,
 				})
-				pubV := report.ApplyDisclosure(fullV, disclosure)
 				outcomes[idx] = candOutcome{
 					fullVerdict:   fullV,
 					publicVerdict: pubV,
@@ -206,6 +235,13 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		}()
 	}
 	wg.Wait()
+
+	// If any candidate was hard-blocked by held_out query budget, fail closed with exit_code=2.
+	for _, o := range outcomes {
+		if o.fullVerdict.Reason == ReasonHeldOutQueryBudgetExceeded {
+			return emitErrorWithReason(jsonMode, stdout, stderr, ReasonHeldOutQueryBudgetExceeded, o.fullVerdict.Error)
+		}
+	}
 
 	// Persist every run and dead-end deterministically in declaration order.
 	entries := make([]compare.Entry, len(candidates.specs))

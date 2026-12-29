@@ -50,9 +50,11 @@ type PublicGates struct {
 }
 
 type PublicHeldOut struct {
-	Enabled      bool   `json:"enabled"`
-	Disclosure   string `json:"disclosure"`
-	CommandCount int    `json:"command_count"`
+	Enabled           bool   `json:"enabled"`
+	Disclosure        string `json:"disclosure"`
+	CommandCount      int    `json:"command_count"`
+	MaxQueriesPerTask int    `json:"max_queries_per_task,omitempty"`
+	RedactRuleIDs     bool   `json:"redact_rule_ids,omitempty"`
 }
 
 type PublicCanary struct {
@@ -117,9 +119,11 @@ func (c *Contract) Inspect() PublicInspection {
 			},
 			Frozen: append([]CommandRule(nil), c.Gates.Frozen...),
 			HeldOut: PublicHeldOut{
-				Enabled:      c.Gates.HeldOut.IsConfigured(),
-				Disclosure:   c.Gates.HeldOut.Disclosure,
-				CommandCount: len(c.Gates.HeldOut.Commands),
+				Enabled:           c.Gates.HeldOut.IsConfigured(),
+				Disclosure:        c.Gates.HeldOut.Disclosure,
+				CommandCount:      len(c.Gates.HeldOut.Commands),
+				MaxQueriesPerTask: c.Gates.HeldOut.MaxQueriesPerTask,
+				RedactRuleIDs:     c.Gates.HeldOut.RedactRuleIDs,
 			},
 			Metrics: MetricsGate{
 				AllowBloatReduction: c.Gates.Metrics.AllowBloatReduction,
@@ -200,8 +204,15 @@ func (p PublicInspection) FormatHuman() string {
 	for _, cmd := range p.Gates.Frozen {
 		fmt.Fprintf(&b, "    - %s (timeout=%s)\n", cmd.ID, cmd.Timeout.Effective())
 	}
-	fmt.Fprintf(&b, "  held_out:        enabled=%t disclosure=%s commands=%d (details redacted)\n",
+	fmt.Fprintf(&b, "  held_out:        enabled=%t disclosure=%s commands=%d",
 		p.Gates.HeldOut.Enabled, p.Gates.HeldOut.Disclosure, p.Gates.HeldOut.CommandCount)
+	if p.Gates.HeldOut.MaxQueriesPerTask > 0 {
+		fmt.Fprintf(&b, " max_queries_per_task=%d", p.Gates.HeldOut.MaxQueriesPerTask)
+	}
+	if p.Gates.HeldOut.RedactRuleIDs {
+		b.WriteString(" redact_rule_ids=true")
+	}
+	b.WriteString(" (details redacted)\n")
 	if p.Gates.Metrics.IsConfigured() {
 		fmt.Fprintf(&b, "  metrics:         %d command(s), allow_bloat_reduction=%t\n",
 			len(p.Gates.Metrics.Commands), p.Gates.Metrics.AllowBloatReduction)

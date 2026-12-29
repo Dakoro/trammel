@@ -128,28 +128,39 @@ WHERE r.status = 'PASS'`).Scan(&passInDeadEnds); err != nil {
 					violations = append(violations, fmt.Sprintf("found %d PASS run(s) also present in dead_ends for same (contract_sha256, base_sha, diff_sha256)", passInDeadEnds))
 				}
 
+				// 4d. Zero lingering IN_FLIGHT promotions remain after completion/reconciliation.
+				var inFlightCount int
+				if err := db.QueryRow(
+					"SELECT COUNT(*) FROM promotions WHERE status = ?",
+					store.PromotionStatusInFlight,
+				).Scan(&inFlightCount); err != nil {
+					violations = append(violations, fmt.Sprintf("check IN_FLIGHT promotions failed: %v", err))
+				} else if inFlightCount > 0 {
+					violations = append(violations, fmt.Sprintf("found %d unresolved IN_FLIGHT promotion(s)", inFlightCount))
+				}
+
 				// 3. Strict HEAD <-> promotions coherence.
 				if headSHA != "" {
 					switch {
 					case headSHA == expectedBaseSHA:
 						var promotedFromBase int
 						if err := db.QueryRow(
-							"SELECT COUNT(*) FROM promotions WHERE status = ? AND base_sha = ?",
-							store.PromotionStatusPromoted, expectedBaseSHA,
+							"SELECT COUNT(*) FROM promotions WHERE status IN (?, ?) AND base_sha = ?",
+							store.PromotionStatusPromoted, store.PromotionStatusCommittedReconciled, expectedBaseSHA,
 						).Scan(&promotedFromBase); err != nil {
 							violations = append(violations, fmt.Sprintf("query promotions for base_sha: %v", err))
 						} else if promotedFromBase > 0 {
-							violations = append(violations, fmt.Sprintf("HEAD is at base_sha %s but found %d PROMOTED row(s) from base_sha", expectedBaseSHA, promotedFromBase))
+							violations = append(violations, fmt.Sprintf("HEAD is at base_sha %s but found %d PROMOTED row(s) (or COMMITTED_RECONCILED) from base_sha", expectedBaseSHA, promotedFromBase))
 						}
 						if expectedNewSHA != "" && expectedNewSHA != expectedBaseSHA {
 							var promotedToNew int
 							if err := db.QueryRow(
-								"SELECT COUNT(*) FROM promotions WHERE status = ? AND new_sha = ?",
-								store.PromotionStatusPromoted, expectedNewSHA,
+								"SELECT COUNT(*) FROM promotions WHERE status IN (?, ?) AND new_sha = ?",
+								store.PromotionStatusPromoted, store.PromotionStatusCommittedReconciled, expectedNewSHA,
 							).Scan(&promotedToNew); err != nil {
 								violations = append(violations, fmt.Sprintf("query promotions for new_sha: %v", err))
 							} else if promotedToNew > 0 {
-								violations = append(violations, fmt.Sprintf("HEAD is at base_sha %s but found %d PROMOTED row(s) targeting new_sha %s", expectedBaseSHA, promotedToNew, expectedNewSHA))
+								violations = append(violations, fmt.Sprintf("HEAD is at base_sha %s but found %d PROMOTED row(s) (or COMMITTED_RECONCILED) targeting new_sha %s", expectedBaseSHA, promotedToNew, expectedNewSHA))
 							}
 						}
 
@@ -158,8 +169,8 @@ WHERE r.status = 'PASS'`).Scan(&passInDeadEnds); err != nil {
 						var contractSHA, diffSHA, runID string
 						rows, err := db.Query(`
 SELECT contract_sha256, diff_sha256, run_id FROM promotions
-WHERE status = ? AND base_sha = ? AND new_sha = ?`,
-							store.PromotionStatusPromoted, expectedBaseSHA, expectedNewSHA,
+WHERE status IN (?, ?) AND base_sha = ? AND new_sha = ?`,
+							store.PromotionStatusPromoted, store.PromotionStatusCommittedReconciled, expectedBaseSHA, expectedNewSHA,
 						)
 						if err != nil {
 							violations = append(violations, fmt.Sprintf("query matching promotions: %v", err))

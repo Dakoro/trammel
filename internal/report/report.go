@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -31,21 +32,52 @@ type DiffStats struct {
 
 // Verdict is the top-level structured evaluation report emitted by `trammel verify`.
 type Verdict struct {
-	SchemaVersion  int                  `json:"schema_version"`
-	Status         string               `json:"status"`
-	Stage          string               `json:"stage"`
-	ContractName   string               `json:"contract_name"`
-	ContractSHA256 string               `json:"contract_sha256"`
-	BaseRef        string               `json:"base_ref"`
-	BaseSHA        string               `json:"base_sha,omitempty"`
-	DiffSHA256     string               `json:"diff_sha256,omitempty"`
-	DurationMS     int64                `json:"duration_ms"`
-	Disclosure     string               `json:"disclosure"`
-	DiffStats      DiffStats            `json:"diff_stats"`
-	Metrics        []gates.MetricResult `json:"metrics,omitempty"`
-	Gates          []gates.Result       `json:"gates"`
-	Error          string               `json:"error,omitempty"`
-	Timestamp      string               `json:"timestamp"`
+	SchemaVersion    int                  `json:"schema_version"`
+	Status           string               `json:"status"`
+	Reason           string               `json:"reason,omitempty"`
+	Stage            string               `json:"stage"`
+	ContractName     string               `json:"contract_name"`
+	ContractSHA256   string               `json:"contract_sha256"`
+	BaseRef          string               `json:"base_ref"`
+	BaseSHA          string               `json:"base_sha,omitempty"`
+	DiffSHA256       string               `json:"diff_sha256,omitempty"`
+	DurationMS       int64                `json:"duration_ms"`
+	Disclosure       string               `json:"disclosure"`
+	DiffStats        DiffStats            `json:"diff_stats"`
+	Metrics          []gates.MetricResult `json:"metrics,omitempty"`
+	Gates            []gates.Result       `json:"gates"`
+	Error            string               `json:"error,omitempty"`
+	BudgetExceeded   bool                 `json:"budget_exceeded,omitempty"`
+	ProbingSuspected bool                 `json:"probing_suspected,omitempty"`
+	Timestamp        string               `json:"timestamp"`
+}
+
+// DisclosureOptions controls held-out rule ID pseudonymization and ladder
+// high-water masking when producing a public agent-facing Verdict.
+type DisclosureOptions struct {
+	HeldOutRuleAliases map[string]string
+	MetricHighWater    map[string]float64
+	MetricMinGains     map[string]float64
+}
+
+const ladderMinEpsilon = 1e-9
+
+// IsMetricLadderImproved reports whether a passing candidate metric strictly
+// improves over its current high-water mark (or baseline if none recorded) by
+// at least max(minGain, 1e-9) along its configured direction.
+func IsMetricLadderImproved(m gates.MetricResult, highWater map[string]float64, minGain float64) bool {
+	if m.Status != gates.StatusPass {
+		return false
+	}
+	ref := m.Baseline
+	if highWater != nil {
+		if prev, ok := highWater[m.ID]; ok {
+			ref = prev
+		}
+	}
+	threshold := math.Max(minGain, ladderMinEpsilon)
+	gain := gates.OrientedDelta(m.Direction, ref, m.Candidate)
+	return gain+1e-12 >= threshold
 }
 
 // DiffSHA256 computes the canonical hex SHA-256 of raw diff bytes.
@@ -83,25 +115,108 @@ func NewVerdict(c *contract.Contract, stage, baseSHA, disclosure string, d *gitw
 }
 
 // ApplyDisclosure returns a deep-copied public Verdict suitable for stdout:
-// - held_out gate is filtered according to disclosure (opaque | summary | full),
+// - held_out gate is filtered according to disclosure (opaque | summary | ladder | full),
 // - stdout and stderr are omitted on PASS commands across all gates to keep agent
 //   context lean (while --audit-log retains the full unfiltered Verdict).
 func ApplyDisclosure(v Verdict, disclosure string) Verdict {
+	return ApplyDisclosureWithOptions(v, disclosure, DisclosureOptions{})
+}
+
+// ApplyDisclosureWithOptions filters a raw Verdict into a public agent-facing Verdict,
+// additionally applying held_out rule ID pseudonymization (ho-01, ho-02, ...) and
+// ladder high-water masking on quantitative metrics when configured.
+func ApplyDisclosureWithOptions(v Verdict, disclosure string, opts DisclosureOptions) Verdict {
 	out := v
 	out.Disclosure = disclosure
-	if v.Metrics != nil {
-		out.Metrics = append([]gates.MetricResult(nil), v.Metrics...)
-	}
-	out.Gates = make([]gates.Result, len(v.Gates))
+	// Host-only anti-probing telemetry stays in --audit-log / raw verdict_json only.
+	out.BudgetExceeded = false
+	out.ProbingSuspected = false
 
-	for i, gr := range v.Gates {
-		if gr.Name != contract.GateHeldOut {
-			out.Gates[i] = cloneGateResultForPublic(gr)
-			continue
+	maskedMetrics := make(map[string]bool)
+	if v.Metrics != nil {
+		out.Metrics = make([]gates.MetricResult, len(v.Metrics))
+		for i, m := range v.Metrics {
+			out.Metrics[i] = applyMetricLadder(m, disclosure, opts, maskedMetrics)
 		}
-		out.Gates[i] = filterHeldOutGate(gr, disclosure)
+	}
+
+	out.Gates = make([]gates.Result, len(v.Gates))
+	for i, gr := range v.Gates {
+		switch gr.Name {
+		case contract.GateHeldOut:
+			out.Gates[i] = filterHeldOutGate(gr, disclosure, opts.HeldOutRuleAliases)
+		case contract.GateMetrics:
+			cp := cloneGateResultForPublic(gr)
+			if disclosure == contract.DisclosureLadder {
+				cp = applyMetricsGateLadder(cp, opts, maskedMetrics)
+			}
+			out.Gates[i] = cp
+		default:
+			out.Gates[i] = cloneGateResultForPublic(gr)
+		}
 	}
 	return out
+}
+
+func applyMetricLadder(m gates.MetricResult, disclosure string, opts DisclosureOptions, maskedMetrics map[string]bool) gates.MetricResult {
+	if disclosure != contract.DisclosureLadder {
+		return m
+	}
+	minGain := 0.0
+	if opts.MetricMinGains != nil {
+		minGain = opts.MetricMinGains[m.ID]
+	}
+	if IsMetricLadderImproved(m, opts.MetricHighWater, minGain) {
+		m.Masked = false
+		m.LadderStatus = gates.LadderStatusImproved
+		return m
+	}
+	maskedMetrics[m.ID] = true
+	m.Candidate = 0
+	m.Delta = 0
+	m.Masked = true
+	m.LadderStatus = gates.LadderStatusNoImprovement
+	return m
+}
+
+func applyMetricsGateLadder(gr gates.Result, opts DisclosureOptions, maskedMetrics map[string]bool) gates.Result {
+	if len(gr.Metrics) > 0 {
+		updated := make([]gates.MetricResult, len(gr.Metrics))
+		for i, m := range gr.Metrics {
+			updated[i] = applyMetricLadder(m, contract.DisclosureLadder, opts, maskedMetrics)
+		}
+		gr.Metrics = updated
+	}
+	if len(maskedMetrics) == 0 {
+		return gr
+	}
+	gr.Redacted = true
+
+	// Redact candidate stdout/stderr for masked metrics so raw numbers do not leak.
+	for i := range gr.Commands {
+		cmdID := gr.Commands[i].ID
+		if strings.HasSuffix(cmdID, ":candidate") {
+			metricID := strings.TrimSuffix(cmdID, ":candidate")
+			if maskedMetrics[metricID] {
+				gr.Commands[i].Stdout = ""
+				gr.Commands[i].Stderr = ""
+			}
+		}
+	}
+
+	// Redact numeric candidate/delta details from metric regression/gain findings.
+	for i := range gr.Findings {
+		f := &gr.Findings[i]
+		if f.RuleID == gates.RuleMetricsRegression || f.RuleID == gates.RuleMetricsInsufficientGain {
+			for metricID := range maskedMetrics {
+				if strings.Contains(f.Message, fmt.Sprintf("%q", metricID)) {
+					f.Message = fmt.Sprintf("metric %q did not improve over high-water mark (values redacted under ladder disclosure)", metricID)
+					break
+				}
+			}
+		}
+	}
+	return gr
 }
 
 func cloneGateResultForPublic(gr gates.Result) gates.Result {
@@ -130,15 +245,15 @@ func cloneGateResultForPublic(gr gates.Result) gates.Result {
 	return cp
 }
 
-func filterHeldOutGate(gr gates.Result, disclosure string) gates.Result {
+func filterHeldOutGate(gr gates.Result, disclosure string, ruleAliases map[string]string) gates.Result {
 	switch disclosure {
 	case contract.DisclosureFull:
 		cp := cloneGateResultForPublic(gr)
 		cp.Redacted = false
 		return cp
 
-	case contract.DisclosureOpaque:
-		// Opaque leaks nothing beyond gate status.
+	case contract.DisclosureOpaque, contract.DisclosureLadder:
+		// Opaque and ladder leak nothing beyond binary gate status.
 		msg := "held-out verification passed"
 		if gr.Status == gates.StatusFail {
 			msg = "held-out verification failed"
@@ -169,12 +284,21 @@ func filterHeldOutGate(gr gates.Result, disclosure string) gates.Result {
 		} else if failed > 0 {
 			summary = fmt.Sprintf("%d/%d held-out command(s) failed (output redacted under summary disclosure)", failed, len(gr.Commands))
 		}
-		// Omit commands (including exit_code) completely; keep only sanitized rule_id findings.
+		// Omit commands (including exit_code) completely; keep only sanitized rule_id findings
+		// (pseudonymized to ho-01, ho-02, ... when redact_rule_ids is enabled).
 		var findings []gates.Finding
 		for _, f := range gr.Findings {
+			displayID := f.RuleID
+			if len(ruleAliases) > 0 {
+				if alias, ok := ruleAliases[f.RuleID]; ok {
+					displayID = alias
+				} else {
+					displayID = "ho-00"
+				}
+			}
 			findings = append(findings, gates.Finding{
-				RuleID:  f.RuleID,
-				Message: fmt.Sprintf("held-out check %q failed", f.RuleID),
+				RuleID:  displayID,
+				Message: fmt.Sprintf("held-out check %q failed", displayID),
 			})
 		}
 		return gates.Result{
@@ -219,8 +343,16 @@ func FormatHuman(v Verdict) string {
 			}
 			b.WriteByte('\n')
 			for _, m := range g.Metrics {
-				fmt.Fprintf(&b, "    * %s: baseline=%.6g candidate=%.6g delta=%+.6g (%s) [%s]\n",
-					m.ID, m.Baseline, m.Candidate, m.Delta, m.Direction, m.Status)
+				if m.Masked || m.LadderStatus == gates.LadderStatusNoImprovement {
+					fmt.Fprintf(&b, "    * %s: baseline=%.6g candidate=<redacted> delta=<redacted> (%s) [%s, %s]\n",
+						m.ID, m.Baseline, m.Direction, m.Status, gates.LadderStatusNoImprovement)
+				} else if m.LadderStatus != "" {
+					fmt.Fprintf(&b, "    * %s: baseline=%.6g candidate=%.6g delta=%+.6g (%s) [%s, %s]\n",
+						m.ID, m.Baseline, m.Candidate, m.Delta, m.Direction, m.Status, m.LadderStatus)
+				} else {
+					fmt.Fprintf(&b, "    * %s: baseline=%.6g candidate=%.6g delta=%+.6g (%s) [%s]\n",
+						m.ID, m.Baseline, m.Candidate, m.Delta, m.Direction, m.Status)
+				}
 			}
 			for _, f := range g.Findings {
 				loc := ""

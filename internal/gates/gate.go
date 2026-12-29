@@ -2,6 +2,7 @@ package gates
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"time"
 
@@ -43,14 +44,72 @@ type CommandOutcome struct {
 	StderrTruncated bool     `json:"stderr_truncated,omitempty"`
 }
 
+const (
+	LadderStatusImproved      = "IMPROVED"
+	LadderStatusNoImprovement = "NO_IMPROVEMENT"
+)
+
 // MetricResult reports the baseline vs candidate measurement for one quantitative metric.
+// When Masked is true (under --disclosure ladder without strict improvement),
+// Candidate and Delta are serialized as JSON null to prevent numeric leakage.
 type MetricResult struct {
-	ID        string  `json:"id"`
-	Baseline  float64 `json:"baseline"`
-	Candidate float64 `json:"candidate"`
-	Delta     float64 `json:"delta"`
-	Direction string  `json:"direction"`
-	Status    Status  `json:"status"`
+	ID           string  `json:"id"`
+	Baseline     float64 `json:"baseline"`
+	Candidate    float64 `json:"candidate"`
+	Delta        float64 `json:"delta"`
+	Direction    string  `json:"direction"`
+	Status       Status  `json:"status"`
+	LadderStatus string  `json:"ladder_status,omitempty"`
+	Masked       bool    `json:"-"`
+}
+
+type metricResultWire struct {
+	ID           string   `json:"id"`
+	Baseline     float64  `json:"baseline"`
+	Candidate    *float64 `json:"candidate"`
+	Delta        *float64 `json:"delta"`
+	Direction    string   `json:"direction"`
+	Status       Status   `json:"status"`
+	LadderStatus string   `json:"ladder_status,omitempty"`
+}
+
+func (m MetricResult) MarshalJSON() ([]byte, error) {
+	w := metricResultWire{
+		ID:           m.ID,
+		Baseline:     m.Baseline,
+		Direction:    m.Direction,
+		Status:       m.Status,
+		LadderStatus: m.LadderStatus,
+	}
+	if !m.Masked {
+		cand := m.Candidate
+		delta := m.Delta
+		w.Candidate = &cand
+		w.Delta = &delta
+	}
+	return json.Marshal(w)
+}
+
+func (m *MetricResult) UnmarshalJSON(data []byte) error {
+	var w metricResultWire
+	if err := json.Unmarshal(data, &w); err != nil {
+		return err
+	}
+	m.ID = w.ID
+	m.Baseline = w.Baseline
+	m.Direction = w.Direction
+	m.Status = w.Status
+	m.LadderStatus = w.LadderStatus
+	if w.Candidate == nil || w.Delta == nil {
+		m.Masked = true
+		m.Candidate = 0
+		m.Delta = 0
+	} else {
+		m.Masked = false
+		m.Candidate = *w.Candidate
+		m.Delta = *w.Delta
+	}
+	return nil
 }
 
 // Result is the structured output of one Gate execution.

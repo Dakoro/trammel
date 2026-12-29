@@ -11,6 +11,7 @@ import (
 	"github.com/dakoro/trammel/internal/contract"
 	"github.com/dakoro/trammel/internal/promote"
 	"github.com/dakoro/trammel/internal/report"
+	"github.com/dakoro/trammel/internal/store"
 )
 
 func runPromote(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -34,7 +35,10 @@ func runPromote(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	dbPath := fs.String("db", "", "host-side SQLite database path")
 	mode := fs.String("mode", promote.ModeCommit, "promotion mode: apply|commit|ff-merge")
 	commitMessage := fs.String("commit-message", "", "commit message for --mode commit (defaults to 'trammel promote: <contract> (<diff_sha>)')")
-	disclosureFlag := fs.String("disclosure", "", "held-out disclosure level: opaque|summary|full")
+	disclosureFlag := fs.String("disclosure", "", "held-out disclosure level: opaque|summary|ladder|full")
+	taskID := fs.String("task-id", "", "provenance: task identifier (required when held_out query budget is active)")
+	maxHeldOutQueries := fs.Int("max-held-out-queries", 0, "override maximum distinct held-out queries per task (>0)")
+	auditLog := fs.String("audit-log", "", "host-side JSONL audit log path")
 	sandboxFlag := fs.String("sandbox", "", "sandbox runner override: local|docker|openshell")
 	dryRun := fs.Bool("dry-run", false, "run precheck, fresh verify, and lock checks without modifying the repository")
 	format := fs.String("format", "human", "output format: human|json")
@@ -74,17 +78,24 @@ func runPromote(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		Mode:              *mode,
 		CommitMessage:     *commitMessage,
 		Disclosure:        *disclosureFlag,
+		TaskID:            *taskID,
+		MaxHeldOutQueries: *maxHeldOutQueries,
+		AuditLog:          *auditLog,
 		DryRun:            *dryRun,
 		Stdin:             stdin,
-		Verify: func(vctx context.Context, c *contract.Contract, rawDiff []byte, baseSHA, disclosure string) (report.Verdict, error) {
-			return ExecuteVerify(vctx, VerifyOptions{
-				Contract:        c,
-				RawDiff:         rawDiff,
-				BaseSHA:         baseSHA,
-				Stage:           StageFinal,
-				Disclosure:      disclosure,
-				KeepGoing:       false,
-				SandboxOverride: *sandboxFlag,
+		VerifyWithContext: func(vctx context.Context, c *contract.Contract, rawDiff []byte, baseSHA, disclosure string, st *store.Store, tid string, maxQ int, aLog string) (report.Verdict, report.Verdict, error) {
+			return ExecuteVerifyWithPublic(vctx, VerifyOptions{
+				Contract:          c,
+				RawDiff:           rawDiff,
+				BaseSHA:           baseSHA,
+				Stage:             StageFinal,
+				Disclosure:        disclosure,
+				KeepGoing:         false,
+				AuditLog:          aLog,
+				SandboxOverride:   *sandboxFlag,
+				Store:             st,
+				TaskID:            tid,
+				MaxHeldOutQueries: maxQ,
 			})
 		},
 	})

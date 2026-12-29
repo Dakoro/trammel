@@ -25,8 +25,16 @@ func TestOpenWALMigrationsAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion: %v", err)
 	}
-	if ver != 2 {
-		t.Fatalf("expected schema version 2, got %d", ver)
+	if ver != 3 {
+		t.Fatalf("expected schema version 3, got %d", ver)
+	}
+
+	var syncMode int
+	if err := st.db.QueryRow("PRAGMA synchronous;").Scan(&syncMode); err != nil {
+		t.Fatalf("query synchronous: %v", err)
+	}
+	if syncMode != 2 {
+		t.Fatalf("expected PRAGMA synchronous=2 (FULL), got %d", syncMode)
 	}
 
 	var mode string
@@ -312,8 +320,8 @@ func TestMigrateV1ToV2PreservesDataAndAddsTables(t *testing.T) {
 	defer st.Close()
 
 	ver, err := st.SchemaVersion()
-	if err != nil || ver != 2 {
-		t.Fatalf("expected upgraded schema version 2, got ver=%d err=%v", ver, err)
+	if err != nil || ver != 3 {
+		t.Fatalf("expected upgraded schema version 3, got ver=%d err=%v", ver, err)
 	}
 	rec, found, err := st.GetRun("legacy-run-1")
 	if err != nil || !found || rec.ContractSHA256 != "csha-v1" {
@@ -437,5 +445,171 @@ func TestOpenReadOnlyEnforcesExistenceAndNoWrites(t *testing.T) {
 	if !afterStat.ModTime().Equal(beforeStat.ModTime()) || afterStat.Size() != beforeStat.Size() {
 		t.Fatalf("read-only DB file changed: before=(%v,%d) after=(%v,%d)",
 			beforeStat.ModTime(), beforeStat.Size(), afterStat.ModTime(), afterStat.Size())
+	}
+}
+
+func TestMigrationV2ToV3PreservesDataAndAddsNewTables(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "v2.db")
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+
+	v2Schema := []string{
+		`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);`,
+		`CREATE TABLE runs (
+			id TEXT PRIMARY KEY, timestamp TEXT NOT NULL, command TEXT NOT NULL,
+			contract_name TEXT NOT NULL, contract_sha256 TEXT NOT NULL,
+			base_ref TEXT NOT NULL, base_sha TEXT NOT NULL, diff_sha256 TEXT NOT NULL,
+			stage TEXT NOT NULL, disclosure TEXT NOT NULL, status TEXT NOT NULL,
+			duration_ms INTEGER NOT NULL, files_changed INTEGER NOT NULL,
+			lines_added INTEGER NOT NULL, lines_deleted INTEGER NOT NULL, net_loc INTEGER NOT NULL,
+			model TEXT NOT NULL DEFAULT '', harness TEXT NOT NULL DEFAULT '',
+			task_id TEXT NOT NULL DEFAULT '', label TEXT NOT NULL DEFAULT '',
+			metrics_json TEXT NOT NULL DEFAULT '', verdict_json TEXT NOT NULL,
+			redacted_verdict_json TEXT NOT NULL
+		);`,
+		`CREATE TABLE dead_ends (
+			id INTEGER PRIMARY KEY AUTOINCREMENT, created_at TEXT NOT NULL,
+			contract_name TEXT NOT NULL, contract_sha256 TEXT NOT NULL,
+			base_sha TEXT NOT NULL, diff_sha256 TEXT NOT NULL, failed_gate TEXT NOT NULL,
+			rule_id TEXT NOT NULL DEFAULT '', summary TEXT NOT NULL,
+			counterexample TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
+			harness TEXT NOT NULL DEFAULT '', task_id TEXT NOT NULL DEFAULT '',
+			occurrences INTEGER NOT NULL DEFAULT 1,
+			UNIQUE(contract_sha256, base_sha, diff_sha256)
+		);`,
+		`CREATE TABLE baseline_cache (
+			contract_sha256 TEXT NOT NULL, base_sha TEXT NOT NULL,
+			status TEXT NOT NULL, duration_ms INTEGER NOT NULL, verified_at TEXT NOT NULL,
+			PRIMARY KEY (contract_sha256, base_sha)
+		);`,
+		`CREATE TABLE run_diffs (
+			diff_sha256 TEXT PRIMARY KEY, diff_content BLOB NOT NULL, created_at TEXT NOT NULL
+		);`,
+		`CREATE TABLE promotions (
+			id TEXT PRIMARY KEY, promoted_at TEXT NOT NULL, contract_name TEXT NOT NULL,
+			contract_sha256 TEXT NOT NULL, base_sha TEXT NOT NULL, new_sha TEXT NOT NULL,
+			diff_sha256 TEXT NOT NULL, mode TEXT NOT NULL, run_id TEXT NOT NULL, status TEXT NOT NULL
+		);`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-12-23T00:00:00Z');`,
+		`INSERT INTO schema_migrations (version, applied_at) VALUES (2, '2026-12-24T00:00:00Z');`,
+		`INSERT INTO promotions (
+			id, promoted_at, contract_name, contract_sha256,
+			base_sha, new_sha, diff_sha256, mode, run_id, status
+		) VALUES (
+			'legacy-promo-v2', '2026-12-24T12:00:00Z', 'demo', 'csha-v2',
+			'bsha-v2', 'nsha-v2', 'dsha-v2', 'commit', 'run-v2', 'PROMOTED'
+		);`,
+	}
+	for _, stmt := range v2Schema {
+		if _, err := rawDB.Exec(stmt); err != nil {
+			t.Fatalf("exec v2 stmt: %v", err)
+		}
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open v2 db: %v", err)
+	}
+	defer st.Close()
+
+	ver, err := st.SchemaVersion()
+	if err != nil || ver != 3 {
+		t.Fatalf("expected schema version 3, got ver=%d err=%v", ver, err)
+	}
+
+	var syncMode int
+	if err := st.db.QueryRow("PRAGMA synchronous;").Scan(&syncMode); err != nil {
+		t.Fatalf("query synchronous: %v", err)
+	}
+	if syncMode != 2 {
+		t.Fatalf("expected PRAGMA synchronous=2 (FULL), got %d", syncMode)
+	}
+
+	// Legacy v2 promotion row must be preserved intact.
+	promos, err := st.ListPromotions("csha-v2")
+	if err != nil || len(promos) != 1 || promos[0].ID != "legacy-promo-v2" || promos[0].NewSHA != "nsha-v2" {
+		t.Fatalf("legacy v2 promotion lost or corrupted: %+v err=%v", promos, err)
+	}
+
+	// Write-Ahead Intent lifecycle.
+	intentID, err := NewPromotionID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.BeginPromotionIntent(PromotionRecord{
+		ID:             intentID,
+		ContractName:   "demo",
+		ContractSHA256: "csha-v2",
+		BaseSHA:        "bsha-v3",
+		DiffSHA256:     "dsha-v3",
+		Mode:           "commit",
+		PID:            4242,
+		RepoPath:       "/tmp/repo-a",
+	}); err != nil {
+		t.Fatalf("BeginPromotionIntent: %v", err)
+	}
+
+	inFlight, err := st.ListInFlightPromotions("/tmp/repo-a")
+	if err != nil || len(inFlight) != 1 || inFlight[0].ID != intentID || inFlight[0].PID != 4242 {
+		t.Fatalf("ListInFlightPromotions(/tmp/repo-a): %+v err=%v", inFlight, err)
+	}
+	allInFlight, err := st.ListInFlightPromotions("")
+	if err != nil || len(allInFlight) != 1 {
+		t.Fatalf("ListInFlightPromotions(\"\"): %+v err=%v", allInFlight, err)
+	}
+
+	if err := st.ReconcilePromotion(intentID, PromotionStatusCommittedReconciled, "nsha-v3", "2026-12-29T10:00:00Z"); err != nil {
+		t.Fatalf("ReconcilePromotion: %v", err)
+	}
+	inFlightAfter, err := st.ListInFlightPromotions("")
+	if err != nil || len(inFlightAfter) != 0 {
+		t.Fatalf("expected 0 IN_FLIGHT after reconcile, got %+v err=%v", inFlightAfter, err)
+	}
+
+	// held_out_queries + metric_high_water tables.
+	if err := st.RecordHeldOutQuery(HeldOutQuery{
+		ContractSHA256: "csha-v2",
+		BaseSHA:        "bsha-v3",
+		TaskID:         "task-1",
+		DiffSHA256:     "d1",
+		FilesJSON:      `["a.go"]`,
+		NetLOC:         2,
+		VerdictStatus:  "FAIL",
+		Disclosure:     "summary",
+	}); err != nil {
+		t.Fatalf("RecordHeldOutQuery: %v", err)
+	}
+	if err := st.RecordHeldOutQuery(HeldOutQuery{
+		ContractSHA256: "csha-v2",
+		BaseSHA:        "bsha-v3",
+		TaskID:         "task-1",
+		DiffSHA256:     "d1",
+		FilesJSON:      `["a.go"]`,
+		NetLOC:         2,
+		VerdictStatus:  "FAIL",
+		Disclosure:     "summary",
+	}); err != nil {
+		t.Fatalf("RecordHeldOutQuery duplicate diff: %v", err)
+	}
+	cnt, err := st.CountDistinctHeldOutQueries("csha-v2", "bsha-v3", "task-1")
+	if err != nil || cnt != 1 {
+		t.Fatalf("expected 1 distinct query, got %d err=%v", cnt, err)
+	}
+	seen, err := st.HasHeldOutQueryDiff("csha-v2", "bsha-v3", "task-1", "d1")
+	if err != nil || !seen {
+		t.Fatalf("expected d1 seen, got %t err=%v", seen, err)
+	}
+
+	if err := st.UpsertMetricHighWater("csha-v2", "bsha-v3", "task-1", "throughput", 123.5, ""); err != nil {
+		t.Fatalf("UpsertMetricHighWater: %v", err)
+	}
+	hw, err := st.GetMetricHighWaters("csha-v2", "bsha-v3", "task-1")
+	if err != nil || hw["throughput"] != 123.5 {
+		t.Fatalf("GetMetricHighWaters: %+v err=%v", hw, err)
 	}
 }

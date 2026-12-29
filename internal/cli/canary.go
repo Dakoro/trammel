@@ -153,13 +153,14 @@ func runCanary(ctx context.Context, args []string, stdout, stderr io.Writer) int
 
 	verifyFn := func(vctx context.Context, ct *contract.Contract, rawDiff []byte) (report.Verdict, error) {
 		return ExecuteVerify(vctx, VerifyOptions{
-			Contract:        ct,
-			RawDiff:         rawDiff,
-			Stage:           StageFinal,
-			Disclosure:      ct.Gates.HeldOut.Disclosure,
-			KeepGoing:       false,
-			SandboxOverride: *sandboxFlag,
-			Runner:          execRunner,
+			Contract:            ct,
+			RawDiff:             rawDiff,
+			Stage:               StageFinal,
+			Disclosure:          ct.Gates.HeldOut.Disclosure,
+			KeepGoing:           false,
+			SandboxOverride:     *sandboxFlag,
+			Runner:              execRunner,
+			BypassHeldOutBudget: true,
 		})
 	}
 

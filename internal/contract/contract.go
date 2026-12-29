@@ -15,7 +15,11 @@ const (
 
 	DisclosureOpaque  = "opaque"
 	DisclosureSummary = "summary"
+	DisclosureLadder  = "ladder"
 	DisclosureFull    = "full"
+
+	BudgetActionBlock  = "block"
+	BudgetActionOpaque = "opaque"
 
 	GateScope       = "scope"
 	GateStatic      = "static"
@@ -216,15 +220,40 @@ type CommandRule struct {
 }
 
 type HeldOutGate struct {
-	HostDir    string        `toml:"host_dir" json:"host_dir"`
-	MountTo    string        `toml:"mount_to" json:"mount_to"`
-	Disclosure string        `toml:"disclosure" json:"disclosure"`
-	Commands   []CommandRule `toml:"commands" json:"commands"`
+	HostDir           string        `toml:"host_dir" json:"host_dir"`
+	MountTo           string        `toml:"mount_to" json:"mount_to"`
+	Disclosure        string        `toml:"disclosure" json:"disclosure"`
+	Commands          []CommandRule `toml:"commands" json:"commands"`
+	MaxQueriesPerTask int           `toml:"max_queries_per_task" json:"max_queries_per_task,omitempty"`
+	OnBudgetExceeded  string        `toml:"on_budget_exceeded" json:"on_budget_exceeded,omitempty"`
+	RedactRuleIDs     bool          `toml:"redact_rule_ids" json:"redact_rule_ids,omitempty"`
 }
 
 // IsConfigured reports whether any held-out field is set in the contract.
 func (h HeldOutGate) IsConfigured() bool {
 	return h.HostDir != "" || h.MountTo != "" || len(h.Commands) > 0
+}
+
+// EffectiveOnBudgetExceeded returns the configured budget exceeded action,
+// defaulting to "block" when omitted without mutating the canonical struct.
+func (h HeldOutGate) EffectiveOnBudgetExceeded() string {
+	if h.OnBudgetExceeded == "" {
+		return BudgetActionBlock
+	}
+	return h.OnBudgetExceeded
+}
+
+// RuleAliases returns a deterministic 1-indexed pseudonym map (real_id -> "ho-01", ...)
+// according to the declaration order in gates.held_out.commands when redact_rule_ids is true.
+func (h HeldOutGate) RuleAliases() map[string]string {
+	if !h.RedactRuleIDs {
+		return nil
+	}
+	aliases := make(map[string]string, len(h.Commands))
+	for i, cmd := range h.Commands {
+		aliases[cmd.ID] = fmt.Sprintf("ho-%02d", i+1)
+	}
+	return aliases
 }
 
 type MetricsGate struct {
@@ -277,7 +306,12 @@ type Mutation struct {
 
 // ValidDisclosure reports whether d is a recognized disclosure level.
 func ValidDisclosure(d string) bool {
-	return d == DisclosureOpaque || d == DisclosureSummary || d == DisclosureFull
+	return d == DisclosureOpaque || d == DisclosureSummary || d == DisclosureLadder || d == DisclosureFull
+}
+
+// ValidBudgetAction reports whether a is a recognized held_out.on_budget_exceeded value.
+func ValidBudgetAction(a string) bool {
+	return a == "" || a == BudgetActionBlock || a == BudgetActionOpaque
 }
 
 // ValidGateName reports whether g is one of the recognized contract gates.

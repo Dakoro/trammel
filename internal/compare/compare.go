@@ -171,8 +171,9 @@ func EntryFromPublicVerdict(runID string, prov store.Provenance, pub report.Verd
 	}
 	if len(pub.Metrics) > 0 {
 		e.Metrics = append([]gates.MetricResult(nil), pub.Metrics...)
-		gain := computeOrientedMetricGain(pub.Metrics)
-		e.MetricGain = &gain
+		if gain, ok := computeOrientedMetricGain(pub.Metrics); ok {
+			e.MetricGain = &gain
+		}
 	}
 	populateFailureSummary(&e, pub)
 	return e
@@ -200,27 +201,28 @@ func EntryFromRunRecord(rec store.RunRecord) Entry {
 		DurationMS:   rec.DurationMS,
 	}
 
-	if strings.TrimSpace(rec.MetricsJSON) != "" {
-		var metrics []gates.MetricResult
-		if err := json.Unmarshal([]byte(rec.MetricsJSON), &metrics); err == nil && len(metrics) > 0 {
-			e.Metrics = metrics
-			gain := computeOrientedMetricGain(metrics)
-			e.MetricGain = &gain
-		}
-	}
-
 	if strings.TrimSpace(rec.RedactedVerdictJSON) != "" {
 		var pub report.Verdict
 		if err := json.Unmarshal([]byte(rec.RedactedVerdictJSON), &pub); err == nil {
 			if e.Error == "" {
 				e.Error = pub.Error
 			}
-			if len(e.Metrics) == 0 && len(pub.Metrics) > 0 {
+			if len(pub.Metrics) > 0 {
 				e.Metrics = append([]gates.MetricResult(nil), pub.Metrics...)
-				gain := computeOrientedMetricGain(pub.Metrics)
-				e.MetricGain = &gain
+				if gain, ok := computeOrientedMetricGain(pub.Metrics); ok {
+					e.MetricGain = &gain
+				}
 			}
 			populateFailureSummary(&e, pub)
+		}
+	}
+	if len(e.Metrics) == 0 && strings.TrimSpace(rec.MetricsJSON) != "" && rec.Disclosure != contract.DisclosureLadder {
+		var metrics []gates.MetricResult
+		if err := json.Unmarshal([]byte(rec.MetricsJSON), &metrics); err == nil && len(metrics) > 0 {
+			e.Metrics = metrics
+			if gain, ok := computeOrientedMetricGain(metrics); ok {
+				e.MetricGain = &gain
+			}
 		}
 	}
 	return e
@@ -237,7 +239,7 @@ func populateFailureSummary(e *Entry, pub report.Verdict) {
 				e.FailedRuleID = g.Findings[0].RuleID
 			}
 			e.Summary = g.Summary
-			if g.Name == contract.GateHeldOut && pub.Disclosure == contract.DisclosureOpaque {
+			if g.Name == contract.GateHeldOut && (pub.Disclosure == contract.DisclosureOpaque || pub.Disclosure == contract.DisclosureLadder) {
 				e.FailedRuleID = ""
 				e.Summary = "held-out verification failed"
 			}
@@ -246,12 +248,17 @@ func populateFailureSummary(e *Entry, pub report.Verdict) {
 	}
 }
 
-func computeOrientedMetricGain(metrics []gates.MetricResult) float64 {
+func computeOrientedMetricGain(metrics []gates.MetricResult) (float64, bool) {
 	sum := 0.0
+	anyUnmasked := false
 	for _, m := range metrics {
+		if m.Masked {
+			continue
+		}
 		sum += m.Delta
+		anyUnmasked = true
 	}
-	return sum
+	return sum, anyUnmasked
 }
 
 func statusRank(status string) int {

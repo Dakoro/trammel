@@ -189,7 +189,14 @@ func validateAndFinalize(c *Contract) error {
 		c.Gates.HeldOut.Disclosure = DisclosureSummary
 	}
 	if !ValidDisclosure(c.Gates.HeldOut.Disclosure) {
-		return fmt.Errorf("gates.held_out.disclosure must be one of opaque, summary, full (got %q)", c.Gates.HeldOut.Disclosure)
+		return fmt.Errorf("gates.held_out.disclosure must be one of opaque, summary, ladder, full (got %q)", c.Gates.HeldOut.Disclosure)
+	}
+	if c.Gates.HeldOut.MaxQueriesPerTask < 0 {
+		return fmt.Errorf("gates.held_out.max_queries_per_task cannot be negative (%d)", c.Gates.HeldOut.MaxQueriesPerTask)
+	}
+	if !ValidBudgetAction(c.Gates.HeldOut.OnBudgetExceeded) {
+		return fmt.Errorf("gates.held_out.on_budget_exceeded must be %q or %q (got %q)",
+			BudgetActionBlock, BudgetActionOpaque, c.Gates.HeldOut.OnBudgetExceeded)
 	}
 	if c.Gates.HeldOut.IsConfigured() {
 		if strings.TrimSpace(c.Gates.HeldOut.HostDir) == "" {
