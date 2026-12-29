@@ -71,10 +71,14 @@ func (c *Contract) Inspect() PublicInspection {
 
 	canaries := make([]PublicCanary, len(c.Canaries))
 	for i, cn := range c.Canaries {
+		expectRuleID := cn.ExpectRuleID
+		if cn.ExpectGateFail == GateHeldOut {
+			expectRuleID = ""
+		}
 		canaries[i] = PublicCanary{
 			Name:           cn.Name,
 			ExpectGateFail: cn.ExpectGateFail,
-			ExpectRuleID:   cn.ExpectRuleID,
+			ExpectRuleID:   expectRuleID,
 		}
 	}
 
@@ -211,7 +215,9 @@ func (p PublicInspection) FormatHuman() string {
 
 	fmt.Fprintf(&b, "\n[canaries] (%d)\n", len(p.Canaries))
 	for _, cn := range p.Canaries {
-		if cn.ExpectRuleID != "" {
+		if cn.ExpectGateFail == GateHeldOut {
+			fmt.Fprintf(&b, "  - %s -> expect %s (rule redacted)\n", cn.Name, cn.ExpectGateFail)
+		} else if cn.ExpectRuleID != "" {
 			fmt.Fprintf(&b, "  - %s -> expect %s (%s)\n", cn.Name, cn.ExpectGateFail, cn.ExpectRuleID)
 		} else {
 			fmt.Fprintf(&b, "  - %s -> expect %s\n", cn.Name, cn.ExpectGateFail)
