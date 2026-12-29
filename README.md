@@ -318,7 +318,9 @@ Trammel signs verified `commit` and `ff-merge` promotions as standard **in-toto 
 
 ## Dedicated-UID Authority Daemon (`trammel authority serve`)
 
-To close the local same-UID bash bypass without requiring containers, run Trammel under a dedicated system user (`trammel`, owning `trammel.toml`, `held_out/`, `trammel.db`, and Ed25519 signing keys with `0700`/`0600`), while coding agents run under an unprivileged user (`aidev`) talking exclusively over a Unix domain socket authenticated by kernel `SO_PEERCRED` (Linux) / `LOCAL_PEERCRED` (Darwin):
+To close the local same-UID bash bypass without requiring containers, run Trammel under a dedicated system user (`trammel`, owning `trammel.toml`, `held_out/`, `trammel.db`, and Ed25519 signing keys with `0700`/`0600`), while coding agents run under an unprivileged user (`aidev`) talking exclusively over a Unix domain socket authenticated by kernel `SO_PEERCRED` (Linux) / `LOCAL_PEERCRED` (Darwin).
+
+For turnkey Linux `systemd` provisioning (`trammel-authority@.service`, `init-service.sh`, `exit-service.sh`, and dry-run test suite), see [deploy/systemd/README.md](deploy/systemd/README.md).
 
 ```sh
 # As user `trammel` (host authority):

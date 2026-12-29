@@ -1,0 +1,55 @@
+[Unit]
+Description=Trammel Authority Daemon (%i)
+Documentation=https://github.com/dakoro/trammel
+After=local-fs.target
+ConditionPathExists=/etc/trammel/%i/trammel.toml
+ConditionPathExists=/etc/trammel/%i/service.env
+
+[Service]
+Type=simple
+User=trammel
+Group=trammel-client
+UMask=0077
+
+# /run/trammel is created as trammel:trammel-client (0750) and preserved across
+# individual instance restarts so sibling instances keep their sockets intact.
+RuntimeDirectory=trammel
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=yes
+
+# Per-project environment (ALLOWED_UIDS, SANDBOX_MODE, EXTRA_ARGS, optional PATH).
+EnvironmentFile=/etc/trammel/%i/service.env
+
+# Note: $EXTRA_ARGS (unbraced) uses systemd's direct argv whitespace splitting
+# without invoking a shell (no globbing or command substitution) and expands to
+# zero arguments when empty (avoiding an empty "" positional argument).
+ExecStart=/usr/local/bin/trammel authority serve \
+  --socket /run/trammel/%i.sock \
+  --socket-mode 0660 \
+  --contract /etc/trammel/%i/trammel.toml \
+  --db /var/lib/trammel/trammel.db \
+  --audit-log /var/log/trammel/%i-audit.jsonl \
+  --escalations-out /var/log/trammel/%i-escalations.jsonl \
+  --sign-key /var/lib/trammel/authority.pem \
+  --allowed-uid "${ALLOWED_UIDS}" \
+  --sandbox "${SANDBOX_MODE}" \
+  $EXTRA_ARGS
+
+Restart=on-failure
+RestartSec=2s
+TimeoutStopSec=15s
+
+# Hardening: ProtectHome is intentionally omitted because target Git repos may
+# live under /home and are granted explicitly via per-project override.conf.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectControlGroups=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+LockPersonality=yes
+RestrictSUIDSGID=yes
+ReadWritePaths=/var/lib/trammel /var/log/trammel /run/trammel
+
+[Install]
+WantedBy=multi-user.target
