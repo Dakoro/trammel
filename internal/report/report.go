@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -50,6 +51,7 @@ type Verdict struct {
 	BudgetExceeded   bool                 `json:"budget_exceeded,omitempty"`
 	ProbingSuspected bool                 `json:"probing_suspected,omitempty"`
 	Timestamp        string               `json:"timestamp"`
+	TouchedFiles     []string             `json:"-"`
 }
 
 // DisclosureOptions controls held-out rule ID pseudonymization and ladder
@@ -90,6 +92,7 @@ func DiffSHA256(raw []byte) string {
 func NewVerdict(c *contract.Contract, stage, baseSHA, disclosure string, d *gitwt.Diff) Verdict {
 	stats := DiffStats{}
 	diffHash := ""
+	var touched []string
 	if d != nil {
 		stats = DiffStats{
 			FilesChanged: len(d.Files),
@@ -98,6 +101,19 @@ func NewVerdict(c *contract.Contract, stage, baseSHA, disclosure string, d *gitw
 			NetLOC:       d.NetLOC,
 		}
 		diffHash = DiffSHA256(d.Raw)
+		seen := make(map[string]struct{}, len(d.Files))
+		for _, f := range d.Files {
+			p := f.PrimaryPath()
+			if p == "" {
+				continue
+			}
+			if _, dup := seen[p]; dup {
+				continue
+			}
+			seen[p] = struct{}{}
+			touched = append(touched, p)
+		}
+		sort.Strings(touched)
 	}
 	return Verdict{
 		SchemaVersion:  contract.SchemaVersion1,
@@ -111,6 +127,7 @@ func NewVerdict(c *contract.Contract, stage, baseSHA, disclosure string, d *gitw
 		Disclosure:     disclosure,
 		DiffStats:      stats,
 		Timestamp:      time.Now().UTC().Format(time.RFC3339),
+		TouchedFiles:   touched,
 	}
 }
 
@@ -131,6 +148,9 @@ func ApplyDisclosureWithOptions(v Verdict, disclosure string, opts DisclosureOpt
 	// Host-only anti-probing telemetry stays in --audit-log / raw verdict_json only.
 	out.BudgetExceeded = false
 	out.ProbingSuspected = false
+	if v.TouchedFiles != nil {
+		out.TouchedFiles = append([]string(nil), v.TouchedFiles...)
+	}
 
 	maskedMetrics := make(map[string]bool)
 	if v.Metrics != nil {

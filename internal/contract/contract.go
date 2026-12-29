@@ -49,6 +49,9 @@ const (
 
 	SeverityBlocking = "blocking"
 	SeverityAdvisory = "advisory"
+
+	CanaryExpectFail = "FAIL"
+	CanaryExpectPass = "PASS"
 )
 
 // Duration wraps time.Duration for strict TOML text decoding and canonical JSON output.
@@ -292,9 +295,23 @@ type HermeticityGate struct {
 
 type Canary struct {
 	Name           string   `toml:"name" json:"name"`
+	Expect         string   `toml:"expect" json:"expect,omitempty"`
 	ExpectGateFail string   `toml:"expect_gate_fail" json:"expect_gate_fail"`
 	ExpectRuleID   string   `toml:"expect_rule_id" json:"expect_rule_id"`
 	Mutation       Mutation `toml:"mutation" json:"mutation"`
+}
+
+// EffectiveExpect returns the canary's expected verdict ("FAIL" by default, or "PASS").
+func (c Canary) EffectiveExpect() string {
+	if c.Expect == CanaryExpectPass {
+		return CanaryExpectPass
+	}
+	return CanaryExpectFail
+}
+
+// ValidCanaryExpect reports whether e is a supported canary expect value ("" defaults to FAIL).
+func ValidCanaryExpect(e string) bool {
+	return e == "" || e == CanaryExpectFail || e == CanaryExpectPass
 }
 
 type Mutation struct {

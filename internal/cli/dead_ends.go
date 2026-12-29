@@ -10,6 +10,7 @@ import (
 	"io"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dakoro/trammel/internal/contract"
 	"github.com/dakoro/trammel/internal/gitwt"
@@ -21,6 +22,12 @@ type deadEndListJSON struct {
 	SchemaVersion int             `json:"schema_version"`
 	Count         int             `json:"count"`
 	DeadEnds      []store.DeadEnd `json:"dead_ends"`
+}
+
+type deadEndExportJSON struct {
+	SchemaVersion int                     `json:"schema_version"`
+	Count         int                     `json:"count"`
+	DeadEnds      []store.ExportedDeadEnd `json:"dead_ends"`
 }
 
 type deadEndShowJSON struct {
@@ -94,10 +101,10 @@ func printDeadEndsUsage(w io.Writer) {
   trammel dead-ends [--db <host-sqlite>] [--format human|json] <subcommand> [options]
 
 Subcommands:
-  list   [--db <path>] [--contract-sha <sha>] [--model <m>] [--harness <h>] [--gate <g>] [--task-id <t>] [--limit 50] [--format human|json]
+  list   [--db <path>] [--contract-sha <sha>] [--base-sha <sha>] [--since <dur|RFC3339>] [--model <m>] [--harness <h>] [--gate <g>] [--task-id <t>] [--limit 50] [--format human|json]
   show   [--db <path>] [--format human|json] <id>
   check  [--db <path>] --contract <path> --diff <file|-> [--repo <dir>] [--base <ref>] [--format human|json]
-  export [--db <path>] [--contract-sha <sha>] [--task-id <t>] [--format json|markdown]
+  export [--db <path>] [--contract-sha <sha>] [--base-sha <sha>] [--since <dur|RFC3339>] [--task-id <t>] [--format json|markdown]
 `)
 }
 
@@ -118,6 +125,8 @@ func runDeadEndsList(args []string, parentDB, parentFormat string, jsonMode bool
 	dbPath := fs.String("db", parentDB, "host-side SQLite database path")
 	format := fs.String("format", defaultFmt, "output format: human|json")
 	contractSHA := fs.String("contract-sha", "", "filter by contract SHA-256")
+	baseSHA := fs.String("base-sha", "", "filter by base commit SHA")
+	since := fs.String("since", "", "filter dead-ends seen since duration (e.g. 24h, 7d) or RFC3339 timestamp")
 	model := fs.String("model", "", "filter by model")
 	harness := fs.String("harness", "", "filter by harness")
 	gate := fs.String("gate", "", "filter by failed gate")
@@ -148,6 +157,10 @@ func runDeadEndsList(args []string, parentDB, parentFormat string, jsonMode bool
 	if *limit < 1 {
 		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--limit must be >= 1 (got %d)", *limit))
 	}
+	sinceCutoff, err := store.ParseSinceFilter(*since, time.Now())
+	if err != nil {
+		return emitError(jsonMode, stdout, stderr, err.Error())
+	}
 
 	st, err := store.Open(*dbPath)
 	if err != nil {
@@ -159,6 +172,8 @@ func runDeadEndsList(args []string, parentDB, parentFormat string, jsonMode bool
 
 	items, err := st.ListDeadEnds(store.DeadEndFilter{
 		ContractSHA: *contractSHA,
+		BaseSHA:     *baseSHA,
+		Since:       sinceCutoff,
 		Model:       *model,
 		Harness:     *harness,
 		Gate:        *gate,
@@ -425,6 +440,8 @@ func runDeadEndsExport(args []string, parentDB, parentFormat string, jsonMode bo
 	dbPath := fs.String("db", parentDB, "host-side SQLite database path")
 	format := fs.String("format", defaultFmt, "export format: json|markdown")
 	contractSHA := fs.String("contract-sha", "", "filter by contract SHA-256")
+	baseSHA := fs.String("base-sha", "", "filter by base commit SHA")
+	since := fs.String("since", "", "filter dead-ends seen since duration (e.g. 24h, 7d) or RFC3339 timestamp")
 	taskID := fs.String("task-id", "", "filter by task ID")
 
 	if err := fs.Parse(args); err != nil {
@@ -448,6 +465,10 @@ func runDeadEndsExport(args []string, parentDB, parentFormat string, jsonMode bo
 	if *dbPath == "" {
 		return emitError(jsonMode, stdout, stderr, "--db is required")
 	}
+	sinceCutoff, err := store.ParseSinceFilter(*since, time.Now())
+	if err != nil {
+		return emitError(jsonMode, stdout, stderr, err.Error())
+	}
 
 	st, err := store.Open(*dbPath)
 	if err != nil {
@@ -459,21 +480,21 @@ func runDeadEndsExport(args []string, parentDB, parentFormat string, jsonMode bo
 
 	items, err := st.ListDeadEnds(store.DeadEndFilter{
 		ContractSHA: *contractSHA,
+		BaseSHA:     *baseSHA,
+		Since:       sinceCutoff,
 		TaskID:      *taskID,
 	})
 	if err != nil {
 		return emitError(jsonMode, stdout, stderr, err.Error())
 	}
 
-	for i := range items {
-		items[i] = store.SanitizeDeadEnd(items[i])
-	}
+	exported := store.BuildExportedDeadEnds(items, nil)
 
 	if *format == "json" {
-		payload := deadEndListJSON{
+		payload := deadEndExportJSON{
 			SchemaVersion: contract.SchemaVersion1,
-			Count:         len(items),
-			DeadEnds:      items,
+			Count:         len(exported),
+			DeadEnds:      exported,
 		}
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
@@ -483,7 +504,7 @@ func runDeadEndsExport(args []string, parentDB, parentFormat string, jsonMode bo
 		return ExitPass
 	}
 
-	fmt.Fprint(stdout, store.FormatDeadEndsMarkdown(items))
+	fmt.Fprint(stdout, store.FormatDeadEndsExportMarkdown(exported))
 	return ExitPass
 }
 

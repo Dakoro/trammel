@@ -42,7 +42,7 @@ func runMCP(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 
 func printMCPUsage(w io.Writer) {
 	fmt.Fprint(w, `Usage:
-  trammel mcp serve --readonly --contract <path> [--db <host-sqlite>] [--repo <dir>] [--transport stdio]
+  trammel mcp serve --readonly --contract <path> [--db <host-sqlite>] [--repo <dir>] [--mcp-audit-log <host-jsonl>] [--transport stdio]
 `)
 }
 
@@ -54,6 +54,7 @@ func runMCPServe(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	contractPath := fs.String("contract", "", "path to trammel.toml")
 	dbPath := fs.String("db", "", "optional host-side SQLite database path (opened strictly read-only)")
 	repoOverride := fs.String("repo", "", "override repo path from contract")
+	mcpAuditLog := fs.String("mcp-audit-log", "", "optional host-side JSONL audit log path for MCP tool/resource invocations (must reside outside repo)")
 	transport := fs.String("transport", "stdio", "MCP transport (only stdio is supported)")
 
 	if err := fs.Parse(args); err != nil {
@@ -87,6 +88,13 @@ func runMCPServe(ctx context.Context, args []string, stdin io.Reader, stdout, st
 		return ExitError
 	}
 
+	if *mcpAuditLog != "" {
+		if err := validateHostPathOutsideRepo("--mcp-audit-log", *mcpAuditLog, c.CanonicalRepo); err != nil {
+			fmt.Fprintf(stderr, "error: %v\n", err)
+			return ExitError
+		}
+	}
+
 	var st *store.Store
 	if *dbPath != "" {
 		if err := validateHostPathOutsideRepo("--db", *dbPath, c.CanonicalRepo); err != nil {
@@ -104,9 +112,10 @@ func runMCPServe(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	}
 
 	srv, err := trammelmcp.NewServer(trammelmcp.Config{
-		Contract: c,
-		Store:    st,
-		Version:  Version,
+		Contract:     c,
+		Store:        st,
+		Version:      Version,
+		AuditLogPath: *mcpAuditLog,
 	})
 	if err != nil {
 		fmt.Fprintf(stderr, "error: initialize mcp server: %v\n", err)

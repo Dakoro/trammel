@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/dakoro/trammel/internal/compare"
 	"github.com/dakoro/trammel/internal/contract"
@@ -27,21 +28,25 @@ const (
 
 // Config configures the strictly read-only Trammel MCP server.
 type Config struct {
-	Contract *contract.Contract
-	Store    *store.Store // Optional; when non-nil it MUST be opened via store.OpenReadOnly.
-	Version  string
+	Contract     *contract.Contract
+	Store        *store.Store // Optional; when non-nil it MUST be opened via store.OpenReadOnly.
+	Version      string
+	AuditLogPath string // Optional host-side JSONL audit log path (must reside outside repo).
 }
 
 // Server wraps the configured MCP SDK server instance.
 type Server struct {
-	mcp      *sdkmcp.Server
-	contract *contract.Contract
-	store    *store.Store
+	mcp          *sdkmcp.Server
+	contract     *contract.Contract
+	store        *store.Store
+	auditLogPath string
 }
 
 // DeadEndsListInput defines parameters for trammel_dead_ends_list.
 type DeadEndsListInput struct {
 	ContractSHA string `json:"contract_sha,omitempty" jsonschema:"optional contract SHA-256 filter"`
+	BaseSHA     string `json:"base_sha,omitempty" jsonschema:"optional base commit SHA filter"`
+	Since       string `json:"since,omitempty" jsonschema:"optional lower-bound duration (e.g. 24h, 7d) or RFC3339 timestamp"`
 	Model       string `json:"model,omitempty" jsonschema:"optional model provenance filter"`
 	Harness     string `json:"harness,omitempty" jsonschema:"optional harness provenance filter"`
 	Gate        string `json:"gate,omitempty" jsonschema:"optional failed gate filter"`
@@ -67,6 +72,8 @@ type DeadEndsCheckOutput struct {
 // DeadEndsExportInput defines parameters for trammel_dead_ends_export.
 type DeadEndsExportInput struct {
 	ContractSHA string `json:"contract_sha,omitempty" jsonschema:"optional contract SHA-256 filter"`
+	BaseSHA     string `json:"base_sha,omitempty" jsonschema:"optional base commit SHA filter"`
+	Since       string `json:"since,omitempty" jsonschema:"optional lower-bound duration (e.g. 24h, 7d) or RFC3339 timestamp"`
 	TaskID      string `json:"task_id,omitempty" jsonschema:"optional task ID filter"`
 	Format      string `json:"format,omitempty" jsonschema:"output format: markdown (default) or json"`
 }
@@ -84,6 +91,12 @@ type deadEndsListPayload struct {
 	DeadEnds      []store.DeadEnd `json:"dead_ends"`
 }
 
+type deadEndsExportPayload struct {
+	SchemaVersion int                     `json:"schema_version"`
+	Count         int                     `json:"count"`
+	DeadEnds      []store.ExportedDeadEnd `json:"dead_ends"`
+}
+
 // NewServer builds a strictly read-only MCP server exposing Trammel's public
 // contract inspection, sanitized dead-end queries, and redacted compare summaries.
 func NewServer(cfg Config) (*Server, error) {
@@ -92,6 +105,15 @@ func NewServer(cfg Config) (*Server, error) {
 	}
 	if cfg.Store != nil && !cfg.Store.ReadOnly() {
 		return nil, fmt.Errorf("security violation: MCP server requires a read-only store opened via store.OpenReadOnly")
+	}
+	if strings.TrimSpace(cfg.AuditLogPath) != "" && cfg.Contract.CanonicalRepo != "" {
+		canonAudit, err := contract.CanonicalPath(cfg.AuditLogPath)
+		if err != nil {
+			return nil, fmt.Errorf("resolve mcp audit log path: %w", err)
+		}
+		if contract.IsPathWithin(cfg.Contract.CanonicalRepo, canonAudit) {
+			return nil, fmt.Errorf("security violation: --mcp-audit-log (%q) must reside outside repo (%q)", cfg.AuditLogPath, cfg.Contract.CanonicalRepo)
+		}
 	}
 	ver := cfg.Version
 	if ver == "" {
@@ -103,8 +125,9 @@ func NewServer(cfg Config) (*Server, error) {
 			Name:    "trammel",
 			Version: ver,
 		}, nil),
-		contract: cfg.Contract,
-		store:    cfg.Store,
+		contract:     cfg.Contract,
+		store:        cfg.Store,
+		auditLogPath: strings.TrimSpace(cfg.AuditLogPath),
 	}
 
 	s.registerTools()
@@ -139,22 +162,34 @@ func (s *Server) registerTools() {
 		Name:        ToolInspect,
 		Description: "Return the public non-leaking contract inspection view (identical to `trammel inspect --format json`). Never exposes held-out paths, commands, or test contents.",
 		Annotations: readOnlyAnnotations("Inspect Trammel Contract"),
-	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, _ struct{}) (*sdkmcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in struct{}) (*sdkmcp.CallToolResult, any, error) {
+		start := time.Now()
 		raw, err := json.MarshalIndent(s.contract.Inspect(), "", "  ")
 		if err != nil {
-			return nil, nil, fmt.Errorf("marshal public inspection: %w", err)
+			retErr := fmt.Errorf("marshal public inspection: %w", err)
+			s.writeAudit(ctx, AuditKindTool, ToolInspect, in, start, 0, retErr)
+			return nil, nil, retErr
 		}
+		s.writeAudit(ctx, AuditKindTool, ToolInspect, in, start, len(raw), nil)
 		return textResult(string(raw)), nil, nil
 	})
 
 	// 2. trammel_dead_ends_list
 	sdkmcp.AddTool[DeadEndsListInput, any](s.mcp, &sdkmcp.Tool{
 		Name:        ToolDeadEndsList,
-		Description: "List sanitized dead-ends from the read-only host SQLite database with optional filters.",
+		Description: "List sanitized dead-ends from the read-only host SQLite database with optional filters (including base_sha and since).",
 		Annotations: readOnlyAnnotations("List Known Dead-Ends"),
-	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in DeadEndsListInput) (*sdkmcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in DeadEndsListInput) (*sdkmcp.CallToolResult, any, error) {
+		start := time.Now()
 		if s.store == nil {
-			return nil, nil, fmt.Errorf("read-only database is not configured (--db required)")
+			retErr := fmt.Errorf("read-only database is not configured (--db required)")
+			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsList, in, start, 0, retErr)
+			return nil, nil, retErr
+		}
+		sinceCutoff, err := store.ParseSinceFilter(in.Since, time.Now())
+		if err != nil {
+			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsList, in, start, 0, err)
+			return nil, nil, err
 		}
 		limit := in.Limit
 		if limit <= 0 {
@@ -162,6 +197,8 @@ func (s *Server) registerTools() {
 		}
 		items, err := s.store.ListDeadEnds(store.DeadEndFilter{
 			ContractSHA: in.ContractSHA,
+			BaseSHA:     in.BaseSHA,
+			Since:       sinceCutoff,
 			Model:       in.Model,
 			Harness:     in.Harness,
 			Gate:        in.Gate,
@@ -169,6 +206,7 @@ func (s *Server) registerTools() {
 			Limit:       limit,
 		})
 		if err != nil {
+			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsList, in, start, 0, err)
 			return nil, nil, err
 		}
 		for i := range items {
@@ -180,8 +218,11 @@ func (s *Server) registerTools() {
 			DeadEnds:      items,
 		}, "", "  ")
 		if err != nil {
-			return nil, nil, fmt.Errorf("marshal dead-ends list: %w", err)
+			retErr := fmt.Errorf("marshal dead-ends list: %w", err)
+			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsList, in, start, 0, retErr)
+			return nil, nil, retErr
 		}
+		s.writeAudit(ctx, AuditKindTool, ToolDeadEndsList, in, start, len(raw), nil)
 		return textResult(string(raw)), nil, nil
 	})
 
@@ -191,8 +232,11 @@ func (s *Server) registerTools() {
 		Description: "Check in-memory (without creating a worktree) whether a candidate unified diff matches a known dead-end.",
 		Annotations: readOnlyAnnotations("Check Diff Against Dead-Ends"),
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in DeadEndsCheckInput) (*sdkmcp.CallToolResult, any, error) {
+		start := time.Now()
 		if s.store == nil {
-			return nil, nil, fmt.Errorf("read-only database is not configured (--db required)")
+			retErr := fmt.Errorf("read-only database is not configured (--db required)")
+			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsCheck, in, start, 0, retErr)
+			return nil, nil, retErr
 		}
 		diffSHA := report.DiffSHA256([]byte(in.Diff))
 		ref := strings.TrimSpace(in.BaseRef)
@@ -202,11 +246,13 @@ func (s *Server) registerTools() {
 
 		baseSHA, err := s.resolveBaseRefReadOnly(ctx, ref)
 		if err != nil {
+			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsCheck, in, start, 0, err)
 			return nil, nil, err
 		}
 
 		de, found, err := s.store.FindDeadEnd(s.contract.SHA256, baseSHA, diffSHA)
 		if err != nil {
+			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsCheck, in, start, 0, err)
 			return nil, nil, err
 		}
 
@@ -223,51 +269,71 @@ func (s *Server) registerTools() {
 
 		raw, err := json.MarshalIndent(out, "", "  ")
 		if err != nil {
-			return nil, nil, fmt.Errorf("marshal dead-end check: %w", err)
+			retErr := fmt.Errorf("marshal dead-end check: %w", err)
+			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsCheck, in, start, 0, retErr)
+			return nil, nil, retErr
 		}
+		s.writeAudit(ctx, AuditKindTool, ToolDeadEndsCheck, in, start, len(raw), nil)
 		return textResult(string(raw)), nil, nil
 	})
 
 	// 4. trammel_dead_ends_export
 	sdkmcp.AddTool[DeadEndsExportInput, any](s.mcp, &sdkmcp.Tool{
 		Name:        ToolDeadEndsExport,
-		Description: "Export sanitized dead-ends as a prompt-ready markdown brief or JSON list.",
+		Description: "Export strictly typed, bounded dead-end records (free of raw summaries/counterexamples) as an untrusted-data-framed markdown table or JSON list.",
 		Annotations: readOnlyAnnotations("Export Dead-Ends Brief"),
-	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in DeadEndsExportInput) (*sdkmcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in DeadEndsExportInput) (*sdkmcp.CallToolResult, any, error) {
+		start := time.Now()
 		if s.store == nil {
-			return nil, nil, fmt.Errorf("read-only database is not configured (--db required)")
+			retErr := fmt.Errorf("read-only database is not configured (--db required)")
+			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsExport, in, start, 0, retErr)
+			return nil, nil, retErr
 		}
 		format := strings.TrimSpace(in.Format)
 		if format == "" {
 			format = "markdown"
 		}
 		if format != "markdown" && format != "json" {
-			return nil, nil, fmt.Errorf("format must be markdown or json (got %q)", format)
+			retErr := fmt.Errorf("format must be markdown or json (got %q)", format)
+			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsExport, in, start, 0, retErr)
+			return nil, nil, retErr
+		}
+		sinceCutoff, err := store.ParseSinceFilter(in.Since, time.Now())
+		if err != nil {
+			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsExport, in, start, 0, err)
+			return nil, nil, err
 		}
 
 		items, err := s.store.ListDeadEnds(store.DeadEndFilter{
 			ContractSHA: in.ContractSHA,
+			BaseSHA:     in.BaseSHA,
+			Since:       sinceCutoff,
 			TaskID:      in.TaskID,
 		})
 		if err != nil {
+			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsExport, in, start, 0, err)
 			return nil, nil, err
 		}
-		for i := range items {
-			items[i] = store.SanitizeDeadEnd(items[i])
-		}
+
+		exported := store.BuildExportedDeadEnds(items, s.contract.Gates.HeldOut.RuleAliases())
 
 		if format == "json" {
-			raw, err := json.MarshalIndent(deadEndsListPayload{
+			raw, err := json.MarshalIndent(deadEndsExportPayload{
 				SchemaVersion: contract.SchemaVersion1,
-				Count:         len(items),
-				DeadEnds:      items,
+				Count:         len(exported),
+				DeadEnds:      exported,
 			}, "", "  ")
 			if err != nil {
-				return nil, nil, fmt.Errorf("marshal dead-ends export: %w", err)
+				retErr := fmt.Errorf("marshal dead-ends export: %w", err)
+				s.writeAudit(ctx, AuditKindTool, ToolDeadEndsExport, in, start, 0, retErr)
+				return nil, nil, retErr
 			}
+			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsExport, in, start, len(raw), nil)
 			return textResult(string(raw)), nil, nil
 		}
-		return textResult(store.FormatDeadEndsMarkdown(items)), nil, nil
+		md := store.FormatDeadEndsExportMarkdown(exported)
+		s.writeAudit(ctx, AuditKindTool, ToolDeadEndsExport, in, start, len(md), nil)
+		return textResult(md), nil, nil
 	})
 
 	// 5. trammel_compare_summary
@@ -275,9 +341,12 @@ func (s *Server) registerTools() {
 		Name:        ToolCompareSummary,
 		Description: "Compute a read-only --from-db tournament ranking from redacted_verdict_json only (never exposes held-out raw verdict_json).",
 		Annotations: readOnlyAnnotations("Compare Runs Summary"),
-	}, func(_ context.Context, _ *sdkmcp.CallToolRequest, in CompareSummaryInput) (*sdkmcp.CallToolResult, any, error) {
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in CompareSummaryInput) (*sdkmcp.CallToolResult, any, error) {
+		start := time.Now()
 		if s.store == nil {
-			return nil, nil, fmt.Errorf("read-only database is not configured (--db required)")
+			retErr := fmt.Errorf("read-only database is not configured (--db required)")
+			s.writeAudit(ctx, AuditKindTool, ToolCompareSummary, in, start, 0, retErr)
+			return nil, nil, retErr
 		}
 		contractSHA := strings.TrimSpace(in.ContractSHA)
 		contractName := ""
@@ -294,6 +363,7 @@ func (s *Server) registerTools() {
 			TaskID:      in.TaskID,
 		})
 		if err != nil {
+			s.writeAudit(ctx, AuditKindTool, ToolCompareSummary, in, start, 0, err)
 			return nil, nil, err
 		}
 
@@ -324,24 +394,36 @@ func (s *Server) registerTools() {
 		})
 		raw, err := compare.FormatJSON(rep)
 		if err != nil {
-			return nil, nil, fmt.Errorf("marshal compare summary: %w", err)
+			retErr := fmt.Errorf("marshal compare summary: %w", err)
+			s.writeAudit(ctx, AuditKindTool, ToolCompareSummary, in, start, 0, retErr)
+			return nil, nil, retErr
 		}
+		s.writeAudit(ctx, AuditKindTool, ToolCompareSummary, in, start, len(raw), nil)
 		return textResult(string(raw)), nil, nil
 	})
 }
 
 func (s *Server) registerResources() {
+	type resourceAuditArgs struct {
+		URI string `json:"uri"`
+	}
+
 	s.mcp.AddResource(&sdkmcp.Resource{
 		URI:         ResourceContractPublicURI,
 		Name:        "contract-public",
 		Title:       "Public Trammel Contract Inspection",
 		Description: "Public non-leaking contract view identical to `trammel inspect --format json`.",
 		MIMEType:    "application/json",
-	}, func(_ context.Context, req *sdkmcp.ReadResourceRequest) (*sdkmcp.ReadResourceResult, error) {
+	}, func(ctx context.Context, req *sdkmcp.ReadResourceRequest) (*sdkmcp.ReadResourceResult, error) {
+		start := time.Now()
+		args := resourceAuditArgs{URI: req.Params.URI}
 		raw, err := json.MarshalIndent(s.contract.Inspect(), "", "  ")
 		if err != nil {
-			return nil, fmt.Errorf("marshal public contract resource: %w", err)
+			retErr := fmt.Errorf("marshal public contract resource: %w", err)
+			s.writeAudit(ctx, AuditKindResource, ResourceContractPublicURI, args, start, 0, retErr)
+			return nil, retErr
 		}
+		s.writeAudit(ctx, AuditKindResource, ResourceContractPublicURI, args, start, len(raw), nil)
 		return &sdkmcp.ReadResourceResult{
 			Contents: []*sdkmcp.ResourceContents{
 				{
@@ -357,16 +439,20 @@ func (s *Server) registerResources() {
 		URI:         ResourceDeadEndsLatestURI,
 		Name:        "dead-ends-latest",
 		Title:       "Latest 20 Dead-Ends",
-		Description: "Markdown brief of the latest 20 sanitized dead-ends for the active contract.",
+		Description: "Strictly typed, bounded markdown table of the latest 20 dead-ends for the active contract.",
 		MIMEType:    "text/markdown",
-	}, func(_ context.Context, req *sdkmcp.ReadResourceRequest) (*sdkmcp.ReadResourceResult, error) {
+	}, func(ctx context.Context, req *sdkmcp.ReadResourceRequest) (*sdkmcp.ReadResourceResult, error) {
+		start := time.Now()
+		args := resourceAuditArgs{URI: req.Params.URI}
 		if s.store == nil {
+			md := store.FormatDeadEndsExportMarkdown(nil)
+			s.writeAudit(ctx, AuditKindResource, ResourceDeadEndsLatestURI, args, start, len(md), nil)
 			return &sdkmcp.ReadResourceResult{
 				Contents: []*sdkmcp.ResourceContents{
 					{
 						URI:      req.Params.URI,
 						MIMEType: "text/markdown",
-						Text:     "## Known Dead-Ends (0)\n\nNo database configured (--db not provided).\n",
+						Text:     md,
 					},
 				},
 			}, nil
@@ -377,17 +463,18 @@ func (s *Server) registerResources() {
 			Limit:       20,
 		})
 		if err != nil {
+			s.writeAudit(ctx, AuditKindResource, ResourceDeadEndsLatestURI, args, start, 0, err)
 			return nil, err
 		}
-		for i := range items {
-			items[i] = store.SanitizeDeadEnd(items[i])
-		}
+		exported := store.BuildExportedDeadEnds(items, s.contract.Gates.HeldOut.RuleAliases())
+		md := store.FormatDeadEndsExportMarkdown(exported)
+		s.writeAudit(ctx, AuditKindResource, ResourceDeadEndsLatestURI, args, start, len(md), nil)
 		return &sdkmcp.ReadResourceResult{
 			Contents: []*sdkmcp.ResourceContents{
 				{
 					URI:      req.Params.URI,
 					MIMEType: "text/markdown",
-					Text:     store.FormatDeadEndsMarkdown(items),
+					Text:     md,
 				},
 			},
 		}, nil

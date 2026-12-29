@@ -59,7 +59,8 @@ type PublicHeldOut struct {
 
 type PublicCanary struct {
 	Name           string `json:"name"`
-	ExpectGateFail string `json:"expect_gate_fail"`
+	Expect         string `json:"expect,omitempty"`
+	ExpectGateFail string `json:"expect_gate_fail,omitempty"`
 	ExpectRuleID   string `json:"expect_rule_id,omitempty"`
 }
 
@@ -79,6 +80,7 @@ func (c *Contract) Inspect() PublicInspection {
 		}
 		canaries[i] = PublicCanary{
 			Name:           cn.Name,
+			Expect:         cn.Expect,
 			ExpectGateFail: cn.ExpectGateFail,
 			ExpectRuleID:   expectRuleID,
 		}
@@ -226,7 +228,9 @@ func (p PublicInspection) FormatHuman() string {
 
 	fmt.Fprintf(&b, "\n[canaries] (%d)\n", len(p.Canaries))
 	for _, cn := range p.Canaries {
-		if cn.ExpectGateFail == GateHeldOut {
+		if cn.Expect == CanaryExpectPass {
+			fmt.Fprintf(&b, "  - %s -> expect PASS\n", cn.Name)
+		} else if cn.ExpectGateFail == GateHeldOut {
 			fmt.Fprintf(&b, "  - %s -> expect %s (rule redacted)\n", cn.Name, cn.ExpectGateFail)
 		} else if cn.ExpectRuleID != "" {
 			fmt.Fprintf(&b, "  - %s -> expect %s (%s)\n", cn.Name, cn.ExpectGateFail, cn.ExpectRuleID)

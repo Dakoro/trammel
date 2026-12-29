@@ -75,7 +75,7 @@ const (
 	ExitFail  = 1
 	ExitError = 2
 
-	Version = "0.3.3"
+	Version = "0.4.0"
 )
 
 // Run executes the trammel CLI with explicit streams and returns the process exit code.
@@ -106,6 +106,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runPromote(ctx, args[1:], stdin, stdout, stderr)
 	case "escalate":
 		return runEscalate(ctx, args[1:], stdout, stderr)
+	case "doctor":
+		return runDoctor(ctx, args[1:], stdout, stderr)
 	case "mcp":
 		return runMCP(ctx, args[1:], stdin, stdout, stderr)
 	case "version", "--version", "-v":
@@ -134,7 +136,8 @@ Usage:
   trammel compare --db <host-sqlite> --from-db (--contract <path> | --contract-sha <sha>) [--base-sha <sha>] [--task-id <id>] [--format human|json]
   trammel promote --contract <path> (--diff <file|-> | --branch <ref> | --run-id <id>) [--repo <dir>] [--target-branch <branch>] [--expect-base-sha <sha>] [--expect-contract-sha <sha>] [--db <host-sqlite>] [--mode apply|commit|ff-merge] [--commit-message <msg>] [--disclosure opaque|summary|ladder|full] [--task-id <id>] [--max-held-out-queries <N>] [--audit-log <host-path>] [--sandbox local|docker|openshell] [--dry-run] [--format human|json]
   trammel escalate --contract <path> --reason <spec_conflict|insufficient_spec|env_defect> --evidence-file <path> --out <host-escalations.jsonl> [--repo <dir>] [--base <ref>] [--task-id <id>] [--model <m>] [--harness <h>] [--format human|json]
-  trammel mcp serve --readonly --contract <path> [--db <host-sqlite>] [--repo <dir>] [--transport stdio]
+  trammel doctor [--contract <path>] [--db <host-sqlite>] [--repo <dir>] [--reconcile] [--format human|json]
+  trammel mcp serve --readonly --contract <path> [--db <host-sqlite>] [--repo <dir>] [--mcp-audit-log <host-jsonl>] [--transport stdio]
   trammel blind-diff --repo <dir> --base <ref> --out <dir> --manifest <host-manifest.json> [--seed N] <cond:rep:ref_or_diff> ...
   trammel score --spec <prereg.json> --manifest <host-manifest.json> --results <graded.json> [--format human|json]
 

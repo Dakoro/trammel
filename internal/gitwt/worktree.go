@@ -77,11 +77,11 @@ func CreateWorktree(ctx context.Context, repoDir, baseSHA string) (*Worktree, er
 	wtDir := filepath.Join(parentDir, "wt")
 
 	unlock := lockRepoMetadata(repoDir)
-	_, addErr := runGit(ctx, repoDir, nil, "worktree", "add", "--detach", wtDir, baseSHA)
+	_, addErr := runGitNoHooks(ctx, repoDir, nil, "worktree", "add", "--detach", wtDir, baseSHA)
 	if addErr != nil {
 		_ = os.RemoveAll(parentDir)
 		pruneCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_, _ = runGit(pruneCtx, repoDir, nil, "worktree", "prune")
+		_, _ = runGitNoHooks(pruneCtx, repoDir, nil, "worktree", "prune")
 		cancel()
 		unlock()
 		return nil, fmt.Errorf("git worktree add: %w", addErr)
@@ -95,15 +95,16 @@ func CreateWorktree(ctx context.Context, repoDir, baseSHA string) (*Worktree, er
 	}, nil
 }
 
-// ApplyDiff checks and applies rawDiff cleanly onto the worktree without 3-way merge.
+// ApplyDiff checks and applies rawDiff cleanly onto the ephemeral worktree without
+// 3-way merge and with Git hooks neutralized (-c core.hooksPath=/dev/null).
 func (w *Worktree) ApplyDiff(ctx context.Context, rawDiff []byte) error {
 	if len(bytes.TrimSpace(rawDiff)) == 0 {
 		return nil
 	}
-	if _, err := runGit(ctx, w.Dir, rawDiff, "apply", "--check", "--whitespace=nowarn"); err != nil {
+	if _, err := runGitNoHooks(ctx, w.Dir, rawDiff, "apply", "--check", "--whitespace=nowarn"); err != nil {
 		return fmt.Errorf("diff check failed (patch does not apply cleanly): %w", err)
 	}
-	if _, err := runGit(ctx, w.Dir, rawDiff, "apply", "--whitespace=nowarn"); err != nil {
+	if _, err := runGitNoHooks(ctx, w.Dir, rawDiff, "apply", "--whitespace=nowarn"); err != nil {
 		return fmt.Errorf("diff apply failed: %w", err)
 	}
 	return nil
@@ -254,14 +255,28 @@ func CommitMessageBody(ctx context.Context, repoDir, ref string) (string, error)
 	return string(out), nil
 }
 
-// PruneWorktrees executes `git worktree prune` under the repository metadata lock.
+// PruneWorktrees executes `git worktree prune` under the repository metadata lock
+// with Git hooks neutralized.
 func PruneWorktrees(ctx context.Context, repoDir string) error {
 	unlock := lockRepoMetadata(repoDir)
 	defer unlock()
-	if _, err := runGit(ctx, repoDir, nil, "worktree", "prune"); err != nil {
+	if _, err := runGitNoHooks(ctx, repoDir, nil, "worktree", "prune"); err != nil {
 		return fmt.Errorf("git worktree prune: %w", err)
 	}
 	return nil
+}
+
+// ShowFileAtSHA returns the raw bytes of relPath at commit baseSHA without
+// mutating repoDir and with Git hooks neutralized.
+func ShowFileAtSHA(ctx context.Context, repoDir, baseSHA, relPath string) ([]byte, error) {
+	if !isHexSHA(baseSHA) {
+		return nil, fmt.Errorf("invalid commit SHA %q", baseSHA)
+	}
+	if strings.TrimSpace(relPath) == "" {
+		return nil, fmt.Errorf("empty repository path")
+	}
+	clean := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
+	return runGitNoHooks(ctx, repoDir, nil, "show", baseSHA+":"+clean)
 }
 
 // CurrentBranch returns the short branch name currently checked out at HEAD.
@@ -417,14 +432,14 @@ func (w *Worktree) Close() error {
 	defer unlock()
 
 	var errs []error
-	if _, err := runGit(cleanupCtx, w.RepoDir, nil, "worktree", "remove", "--force", w.Dir); err != nil {
+	if _, err := runGitNoHooks(cleanupCtx, w.RepoDir, nil, "worktree", "remove", "--force", w.Dir); err != nil {
 		errs = append(errs, err)
 	}
 	parentDir := filepath.Dir(w.Dir)
 	if err := os.RemoveAll(parentDir); err != nil {
 		errs = append(errs, err)
 	}
-	if _, err := runGit(cleanupCtx, w.RepoDir, nil, "worktree", "prune"); err != nil {
+	if _, err := runGitNoHooks(cleanupCtx, w.RepoDir, nil, "worktree", "prune"); err != nil {
 		errs = append(errs, err)
 	}
 	if len(errs) > 0 {
@@ -544,6 +559,13 @@ func diffUntrackedFile(ctx context.Context, dir, relPath string) ([]byte, error)
 		}
 	}
 	return stdout.Bytes(), nil
+}
+
+func runGitNoHooks(ctx context.Context, dir string, stdin []byte, args ...string) ([]byte, error) {
+	noHookArgs := make([]string, 0, len(args)+2)
+	noHookArgs = append(noHookArgs, "-c", "core.hooksPath=/dev/null")
+	noHookArgs = append(noHookArgs, args...)
+	return runGit(ctx, dir, stdin, noHookArgs...)
 }
 
 func runGit(ctx context.Context, dir string, stdin []byte, args ...string) ([]byte, error) {

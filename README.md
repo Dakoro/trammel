@@ -2,13 +2,14 @@
 
 `trammel` is a deterministic, out-of-sandbox judge for coding agents (Claude Code, Codex, OpenCode, Pi, Antigravity, OpenHands, CI).
 
-It evaluates candidate diffs, branches, or working trees inside ephemeral detached `git worktree`s (locally or inside hardened `docker` / `openshell` sandboxes) against a host-frozen contract (`trammel.toml`), keeps held-out tests and SQLite telemetry physically separated from the workspace, enforces strict output disclosure (`opaque | summary | full`), tracks dead-ends, compares models/harnesses deterministically, supports blinded ablation studies, promotes verified changes atomically with anti-TOCTOU guarantees, exposes a read-only MCP server over `stdio`, and proves with mutation canaries (`trammel canary`) that guardrails have not silently regressed.
+It evaluates candidate diffs, branches, or working trees inside ephemeral detached `git worktree`s (with Git hooks neutralized via `-c core.hooksPath=/dev/null`, locally or inside hardened `docker` / `openshell` sandboxes) against a host-frozen contract (`trammel.toml`), keeps held-out tests and SQLite telemetry physically separated from the workspace, enforces anti-probing disclosure controls (`opaque | summary | ladder | full`, `max_queries_per_task`, `ho-01` rule-ID pseudonymization, Wiedmann micro-diff burst detection), tracks and exports strictly typed dead-ends, compares models/harnesses deterministically, supports blinded ablation studies, promotes verified changes atomically with crash-resilient *Write-Ahead Intent* + anti-TOCTOU guarantees, provides a structured out-of-verdicts escalation channel (`trammel escalate`), exposes a read-only audited MCP server over `stdio`, audits host security and recovers crashed promotions via `trammel doctor`, and proves with negative & positive mutation canaries (`trammel canary`) that guardrails neither silently regress nor over-reject.
 
 ## Architecture & Security Invariants
 
 - **Single static binary (`CGO_ENABLED=0`, Go ≥ 1.24)** — zero LLM calls, strictly 3 direct external dependencies (`github.com/BurntSushi/toml`, pure-Go `modernc.org/sqlite`, and `github.com/modelcontextprotocol/go-sdk`).
-- **Physical host / workspace separation (fail-closed, `exit_code = 2`)** — `trammel.toml`, `gates.held_out.host_dir`, `--audit-log`, `--db`, and `blind-diff --manifest` must reside outside the target repository (and `--manifest` outside `--out`), verified after canonical symlink resolution including dangling symlinks.
-- **Zero in-place mutation during verification** — resolves `base_ref` to an immutable SHA (`LC_ALL=C`, `GIT_TERMINAL_PROMPT=0`), checks out a temporary `git worktree add --detach`, applies the candidate patch cleanly (`git apply --check` + `git apply`, no 3-way merge), and always tears down the worktree (including on `SIGINT`/`SIGTERM`).
+- **Physical host / workspace separation (fail-closed, `exit_code = 2`)** — `trammel.toml`, `gates.held_out.host_dir`, `--audit-log`, `--mcp-audit-log`, `--db`, `escalate --out`, and `blind-diff --manifest` must reside outside the target repository (and `--manifest` outside `--out`), verified after canonical symlink resolution including dangling symlinks.
+- **Zero in-place mutation & hook neutralization during verification** — resolves `base_ref` to an immutable SHA (`LC_ALL=C`, `GIT_TERMINAL_PROMPT=0`), checks out a temporary `git -c core.hooksPath=/dev/null worktree add --detach` (neutralizing malicious `.git/hooks/*` in untrusted repositories), applies the candidate patch cleanly (`git apply --check` + `git apply`, no 3-way merge), and always tears down the worktree (including on `SIGINT`/`SIGTERM`).
+- **Crash-consistent SQLite WAL (`PRAGMA synchronous = FULL`)** — Linux Open File Description (OFD) locks (`sqlite.OFDLocking(true)`), macOS `fullfsync` + `checkpoint_fullfsync`, `core.fsync=all` on Git promotion mutations, and *Write-Ahead Intent* (`IN_FLIGHT` → Git mutate → `PROMOTED`) formally modeled in [docs/design/specs/promote.tla](docs/design/specs/promote.tla).
 - **Filesystem confinement (`os.Root`)** — all worktree file inspection uses `os.OpenRoot(worktreeDir)` to block `../` traversal and escaping symlinks; symlinks and binary diffs are forbidden by default.
 - **Sanitized & isolated execution** — `LocalRunner` builds a minimal environment from scratch (`PATH`, disposable `HOME`/`TMPDIR`, explicit `env.passthrough`/`env.set`), isolates every command in its own Unix process group (`Setpgid: true`), kills the full process tree (`-pgid`) on timeout, and bounds `stdout`/`stderr` capture (64 KiB default). `DockerRunner` and `OpenShellRunner` execute commands inside isolated sandboxes with zero silent fallback to `local`.
 - **Determinism & non-leakage** — strict TOML decoding (`md.Undecoded()`), RE2 stdlib regexes, portable `${REPO}` / `${WORKTREE}` placeholders expanded only at execution time (after `contract_sha256` computation), structural redaction of `held_out` output across `verify`, `promote`, `dead-ends`, `compare`, and `mcp serve`, and guaranteed JSON `ERROR` payloads on `exit_code = 2` whenever `--format json` is requested.
@@ -35,13 +36,15 @@ make demo
 | --- | --- |
 | `trammel init [--out trammel.toml]` | Write a commented v1 contract template |
 | `trammel inspect --contract <path> [--repo <dir>] [--base <ref>] [--format human\|json]` | Display `contract_sha256` and public rules (including `[sandbox]` if configured and `held_out.command_count` only) without exposing `held_out` |
-| `trammel verify --contract <path> (--diff <file\|-> \| --branch <ref> \| --worktree <dir>) [--repo <dir>] [--base <ref>] [--stage plan\|final] [--disclosure opaque\|summary\|full] [--sandbox local\|docker\|openshell] [--format human\|json] [--keep-going] [--audit-log <host-jsonl>] [--db <host-sqlite>] [--model <m>] [--harness <h>] [--task-id <id>] [--label <l>]` | Evaluate a candidate change (`plan`: `apply → scope → static`; `final`: `+ frozen → held_out → [metrics] → hermeticity`), optionally recording verdicts, raw diffs (`run_diffs`), and dead-ends in host SQLite |
-| `trammel canary --contract <path> [--repo <dir>] [--base <ref>] [--sandbox local\|docker\|openshell] [--jobs N] [--only name,...] [--skip-baseline] [--no-progress] [--db <host-sqlite>] [--no-baseline-cache] [--format human\|json]` | Verify baseline empty diff passes (caching `PASS` per `(contract_sha256, base_sha)` when `--db` is set), then replay mutation canaries concurrently |
-| `trammel dead-ends [--db <host-sqlite>] [--format human\|json] (list \| show <id> \| check \| export)` | Inspect, pre-check (`exit 1` on known dead-end without creating a worktree), or export (`json\|markdown`) previously failed approaches without leaking `held_out` details |
-| `trammel compare --contract <path> --db <host-sqlite> --task-id <id> --candidate <spec> [...] [--repo <dir>] [--base <ref>] [--disclosure opaque\|summary\|full] [--sandbox local\|docker\|openshell] [--jobs N] [--format human\|json]` | Run a parallel multi-model / multi-harness tournament on the same `(contract_sha256, base_sha)`, persist runs, `run_diffs`, and dead-ends, and rank candidates deterministically |
+| `trammel verify --contract <path> (--diff <file\|-> \| --branch <ref> \| --worktree <dir>) [--repo <dir>] [--base <ref>] [--stage plan\|final] [--disclosure opaque\|summary\|ladder\|full] [--max-held-out-queries <N>] [--sandbox local\|docker\|openshell] [--format human\|json] [--keep-going] [--audit-log <host-jsonl>] [--db <host-sqlite>] [--model <m>] [--harness <h>] [--task-id <id>] [--label <l>]` | Evaluate a candidate change (`plan`: `apply → scope → static`; `final`: `+ frozen → held_out → [metrics] → hermeticity`), enforcing held-out query budgets, micro-diff probing detection, rule-ID pseudonymization, and `ladder` metric high-water masking |
+| `trammel canary --contract <path> [--repo <dir>] [--base <ref>] [--sandbox local\|docker\|openshell] [--jobs N] [--only name,...] [--skip-baseline] [--no-progress] [--db <host-sqlite>] [--no-baseline-cache] [--format human\|json]` | Verify baseline empty diff passes, then replay negative (`expect = "FAIL"`) and positive (`expect = "PASS"`) mutation canaries concurrently with strict zero-offset hunk anchoring (`canary.hunk_drift`) |
+| `trammel dead-ends [--db <host-sqlite>] [--format human\|json] (list \| show <id> \| check \| export) [--base-sha <sha>] [--since <dur\|RFC3339>]` | Inspect, pre-check (`exit 1` on known dead-end without creating a worktree), or export strictly typed, bounded dead-end records (`json\|markdown`) free of untrusted free-text summaries/counterexamples |
+| `trammel compare --contract <path> --db <host-sqlite> --task-id <id> --candidate <spec> [...] [--repo <dir>] [--base <ref>] [--disclosure opaque\|summary\|ladder\|full] [--max-held-out-queries <N>] [--audit-log <host-jsonl>] [--sandbox local\|docker\|openshell] [--jobs N] [--format human\|json]` | Run a multi-model / multi-harness tournament on the same `(contract_sha256, base_sha)`, persist runs, `run_diffs`, and dead-ends, and rank candidates deterministically |
 | `trammel compare --db <host-sqlite> --from-db (--contract <path> \| --contract-sha <sha>) [--base-sha <sha>] [--task-id <id>] [--format human\|json]` | Rank previously recorded runs directly from SQLite (`redacted_verdict_json` only) without re-executing |
-| `trammel promote --contract <path> (--diff <file\|-> \| --branch <ref> \| --run-id <id>) [--repo <dir>] [--target-branch <branch>] [--expect-base-sha <sha>] [--expect-contract-sha <sha>] [--db <host-sqlite>] [--mode apply\|commit\|ff-merge] [--commit-message <msg>] [--disclosure opaque\|summary\|full] [--sandbox local\|docker\|openshell] [--dry-run] [--format human\|json]` | Atomically verify (`--stage final`) and promote a verified candidate onto the target repository with cross-process locking, anti-TOCTOU re-checks, guaranteed rollback, and audit trailers |
-| `trammel mcp serve --readonly --contract <path> [--db <host-sqlite>] [--repo <dir>] [--transport stdio]` | Serve a strictly read-only MCP server over `stdio` exposing public contract inspection, sanitized dead-end tools, redacted compare rankings, and resources |
+| `trammel promote --contract <path> (--diff <file\|-> \| --branch <ref> \| --run-id <id>) [--repo <dir>] [--target-branch <branch>] [--expect-base-sha <sha>] [--expect-contract-sha <sha>] [--db <host-sqlite>] [--mode apply\|commit\|ff-merge] [--commit-message <msg>] [--disclosure opaque\|summary\|ladder\|full] [--task-id <id>] [--max-held-out-queries <N>] [--audit-log <host-jsonl>] [--sandbox local\|docker\|openshell] [--dry-run] [--format human\|json]` | Atomically verify (`--stage final`) and promote a verified candidate onto the target repository with *Write-Ahead Intent* crash recovery (`SIGKILL`), cross-process `Flock`, anti-TOCTOU re-checks, `-c core.fsync=all`, rollback, and audit trailers |
+| `trammel escalate --contract <path> --reason <spec_conflict\|insufficient_spec\|env_defect> --evidence-file <path> --out <host-escalations.jsonl> [--repo <dir>] [--base <ref>] [--task-id <id>] [--model <m>] [--harness <h>] [--format human\|json]` | Record a structured, bounded (`<= 64 KiB` excerpt + full SHA-256) out-of-verdicts escalation to an isolated host JSONL file under `Flock` without touching `trammel.db` |
+| `trammel doctor [--contract <path>] [--db <host-sqlite>] [--repo <dir>] [--reconcile] [--format human\|json]` | Audit host/repo separation, permissions, UID isolation, Linux `ptrace_scope`, available sandbox runners, SQLite integrity, and orphaned `IN_FLIGHT` promotions (optionally reconciling via `--reconcile`) |
+| `trammel mcp serve --readonly --contract <path> [--db <host-sqlite>] [--repo <dir>] [--mcp-audit-log <host-jsonl>] [--transport stdio]` | Serve a strictly read-only MCP server over `stdio` with optional `Flock`-protected JSONL invocation audit logging (`args_sha256` only, zero raw diff leakage) |
 | `trammel blind-diff --repo <dir> --base <ref> --out <dir> --manifest <host-manifest.json> [--seed N] [--format human\|json] <condition:replicate:ref_or_diff> ...` | Extract, strip identifying headers, shuffle, and write anonymized `cand-XX.diff` files while keeping the secret mapping strictly outside `--repo` and `--out` |
 | `trammel score --spec <prereg.json> --manifest <host-manifest.json> --results <graded.json> [--format human\|json]` | Deterministically score blind-graded ablation replicates, disqualify leaked entries, prune broader conditions lacking median gain or regressing probes, and emit `PROMOTE`, `HOLD`, or `REJECT` |
 
@@ -53,18 +56,19 @@ make demo
 
 1. **Precheck (`exit_code = 2`)** — validates single source (`--diff`, `--branch`, or `--run-id` loaded autonomously from SQLite `run_diffs`), verifies `--db` and `held_out.host_dir` reside outside `repo`, checks that `repo` is strictly clean (`git status --porcelain` empty, no `MERGE_HEAD`/`rebase-merge`/`rebase-apply`/`CHERRY_PICK_HEAD`), checks `--target-branch` matches checked-out `HEAD` (never implicit `git checkout`), verifies `--expect-base-sha` / `--expect-contract-sha` (`promote.toctou_mismatch`), and pins the candidate diff bytes (and `branch_sha` for `ff-merge`) in memory.
 2. **Fresh verification (`verify --stage final`)** — always re-runs the full `final` pipeline in an ephemeral worktree pinned on `(base_sha, diff)`. Past `PASS` verdicts never bypass this step. On `FAIL`, records in SQLite (`runs`, `run_diffs`, `dead_ends`, `promotions` as `REJECTED`), leaves the repo untouched, and returns `exit_code = 1` with disclosure-filtered output.
-3. **Exclusive cross-process lock & anti-TOCTOU re-check (`syscall.Flock`)** — acquires an exclusive lock on `<lock_dir>/<sha256(realRepoPath)>.lock` (`lock_dir` = parent of `--db`, or `$TMPDIR/trammel-locks`) and re-verifies under lock that `HEAD == base_sha`, `--target-branch` is unchanged, `repo` is still strictly clean, and a full reload of `trammel.toml` + `held_out` tree produces the exact same `contract_sha256`. Any drift aborts cleanly with `exit_code = 2` (`promote.toctou_drift`).
-4. **Atomic application & rollback (under lock):**
+3. **Exclusive cross-process lock, crash reconciliation & anti-TOCTOU re-check (`syscall.Flock`)** — acquires an exclusive lock on `<lock_dir>/<sha256(realRepoPath)>.lock` (`lock_dir` = parent of `--db`, or `$TMPDIR/trammel-locks`), idempotently reconciles any orphaned `IN_FLIGHT` promotion left by a prior `SIGKILL` (`COMMITTED_RECONCILED` when Git `HEAD` carries matching Trammel trailers / `ff-merge` diff hash, `ABORTED_CRASH` when pre-mutation or cleanly revertible interrupted apply, or fail-closed `CONFLICT_MANUAL` with `exit_code = 2` and `reason = "promote.reconcile_conflict"` without overwriting Git), and re-verifies under lock that `HEAD == base_sha`, `--target-branch` is unchanged, `repo` is still strictly clean, and a full reload of `trammel.toml` + `held_out` tree produces the exact same `contract_sha256`. Any drift aborts cleanly with `exit_code = 2` (`promote.toctou_drift`).
+4. **Write-Ahead Intent, atomic application & rollback (under lock):**
    - `--dry-run` — reports `READY` (`exit_code = 0`) without modifying the repository.
-   - `--mode apply` — `git apply --check` then `git apply`.
-   - `--mode commit` (default) — `git apply --index` then `git commit` with `--commit-message` (or default `trammel promote: <contract> (<diff_sha12>)`) and mandatory Git trailers:
+   - Otherwise, inserts a durable `IN_FLIGHT` row (`PRAGMA synchronous = FULL`) before mutating Git, executes Git mutations with `-c core.fsync=all`, and transitions the row to `PROMOTED` (`FinalizePromotion`). See [docs/design/specs/promote.tla](docs/design/specs/promote.tla) for the TLA+ state machine and safety invariants.
+   - `--mode apply` — `git -c core.fsync=all apply`.
+   - `--mode commit` (default) — `git -c core.fsync=all apply --index` then `git -c core.fsync=all commit` with `--commit-message` (or default `trammel promote: <contract> (<diff_sha12>)`) and mandatory Git trailers:
      ```text
      Trammel-Contract-SHA256: <contract_sha256>
      Trammel-Base-SHA: <base_sha>
      Trammel-Diff-SHA256: <diff_sha256>
      ```
-     If `git commit` fails after `git apply --index`, `trammel` immediately rolls back via `git reset --hard <base_sha>`.
-   - `--mode ff-merge` (`--branch` only) — `git merge --ff-only <pinned_branch_sha>`.
+     If `git commit` or DB finalization fails, `trammel` immediately rolls back via `git reset --hard <base_sha>`.
+   - `--mode ff-merge` (`--branch` only) — `git -c core.fsync=all merge --ff-only <pinned_branch_sha>`.
 
 ```sh
 # Dry-run with explicit TOCTOU expectations
@@ -96,6 +100,7 @@ make demo
 
 - `--readonly` is **mandatory** (`exit_code = 2` if omitted).
 - `--transport` only accepts `stdio`.
+- Optional `--mcp-audit-log <host-jsonl>` (must reside outside `repo`) appends one `Flock`-synchronized JSONL audit record (`0600`) per tool call and resource read with `args_sha256` (never raw diffs or cleartext arguments), `duration_ms`, `status`, and `result_bytes`.
 - When `--db` is supplied, `trammel` validates host/repo separation and opens SQLite with `?mode=ro` + `PRAGMA query_only = ON;` (never creates a missing DB file, never runs migrations or writes).
 - No tool or resource can access `gates.held_out.host_dir`, held-out commands, or raw `runs.verdict_json`.
 
@@ -104,9 +109,9 @@ make demo
 | Tool | Description |
 | --- | --- |
 | `trammel_inspect` | Public non-leaking contract view identical to `trammel inspect --format json` |
-| `trammel_dead_ends_list` | Filter sanitized dead-ends (`contract_sha`, `model`, `harness`, `gate`, `task_id`, `limit`) |
+| `trammel_dead_ends_list` | Filter sanitized dead-ends (`contract_sha`, `base_sha`, `since`, `model`, `harness`, `gate`, `task_id`, `limit`) |
 | `trammel_dead_ends_check` | In-memory dead-end check (`diff`, optional `base_ref` resolved read-only via `git rev-parse`, zero worktrees) returning `{known, dead_end?}` |
-| `trammel_dead_ends_export` | Export sanitized dead-end brief (`contract_sha`, `task_id`, `format`: `markdown\|json`) |
+| `trammel_dead_ends_export` | Export strictly typed, bounded dead-end records (`contract_sha`, `base_sha`, `since`, `task_id`, `format`: `markdown\|json`) free of untrusted free-text summaries/counterexamples |
 | `trammel_compare_summary` | Read-only `--from-db` ranking computed strictly from `redacted_verdict_json` |
 
 ### Exposed Resources
@@ -256,8 +261,29 @@ Deterministic ranking order: `PASS` > `FAIL` > `ERROR` → highest oriented metr
   --format json
 ```
 
+### Anti-Probing Controls (`[gates.held_out]`, `--disclosure ladder`, `trammel escalate`)
+
+Optional anti-overfitting controls in `[gates.held_out]` (omitting them preserves the exact `contract_sha256` of existing contracts):
+
+```toml
+[gates.held_out]
+host_dir = "../held_out"
+mount_to = ".held_out"
+disclosure = "summary"       # "opaque" | "summary" | "ladder" | "full"
+max_queries_per_task = 5     # cap distinct diff_sha256 evaluations per (contract_sha256, base_sha, task_id); requires --db + --task-id
+on_budget_exceeded = "block" # "block" (default, exit 2 held_out.query_budget_exceeded) | "opaque" (fallback + audit flag)
+redact_rule_ids = true       # pseudonymize held_out rule IDs as ho-01, ho-02, ... in agent outputs & dead_ends (host audit log & canary keep real IDs)
+```
+
+- **Wiedmann micro-diff burst detection:** when 4+ of the last 5 distinct `held_out` queries on `(contract_sha256, base_sha, task_id)` target the exact same file set with `|net_loc_i - net_loc_{i-1}| <= 5`, `trammel` marks `probing_suspected: true` in `--audit-log` and forces agent disclosure to `opaque`.
+- **`--disclosure ladder`:** seals `held_out` at `opaque` level and reveals `[gates.metrics]` candidate values/deltas only when strictly improving over `metric_high_water` (or baseline) by at least `max(min_gain, 1e-9)`; otherwise masks them as `null` with `ladder_status: "NO_IMPROVEMENT"`.
+- **Positive canaries (`expect = "PASS"`) & anti-*hunk drift*:** `[[canaries]]` supports `expect = "PASS"` (valid refactorings expected to pass all gates; over-rejections report `[OVER_REJECTED]` with `exit_code = 1`) and rejects drifted canary patches at offset != 0 (`canary.hunk_drift`).
+- **Typed `dead-ends export` (MCP06/ASI06):** `trammel dead-ends export`, `trammel_dead_ends_export`, and `trammel://dead-ends/latest` emit only strictly typed, bounded fields (`id`, `contract_sha256`, `base_sha`, `diff_sha256`, `failed_gate`, `rule_id`, `error_code`, `files`, `occurrences`, `model`, `harness`, `task_id`, `last_seen_at`) framed as untrusted data — never raw free-text summaries or counterexamples — and support `--base-sha` and `--since` (`24h`, `7d`, RFC3339).
+- **Out-of-verdicts escalations (`trammel escalate`):** allows agents to escalate `spec_conflict`, `insufficient_spec`, or `env_defect` with a bounded evidence excerpt (`<= 64 KiB` + full SHA-256) written atomically to a host JSONL file under `Flock` without touching `trammel.db`.
+- **Host diagnostics & crash recovery (`trammel doctor [--reconcile]`):** runs read-only checks (`host_repo_separation`, `permissions`, `uid_isolation`, Linux `ptrace_scope`, `sandbox_runners`, `db_integrity`, `promote_in_flight`) and, with `--reconcile`, recovers orphaned `IN_FLIGHT` promotions via `promote.Reconcile`.
+
 ### Exit Codes
 
-- `0` — `PASS` / `PROMOTED` or `READY` (`promote`) / all canaries caught / unknown dead-end (`dead-ends check`) / at least one `PASS` (`compare`) / `PROMOTE` or `HOLD` (`score`)
-- `1` — `FAIL` / `REJECTED` (`promote`) / canary missed or mismatched / known dead-end (`dead-ends check`) / zero `PASS` (`compare`) / `REJECT` (`score`)
-- `2` — `ERROR` (invalid contract, security violation, TOCTOU mismatch/drift, unavailable sandbox, malformed arguments, missing ref/replicates, unapplicable diff, infrastructure error)
+- `0` — `PASS` / `PROMOTED` or `READY` (`promote`) / `ESCALATED` (`escalate`) / `PASS` or `WARN` (`doctor`) / all canaries caught or passed / unknown dead-end (`dead-ends check`) / at least one `PASS` (`compare`) / `PROMOTE` or `HOLD` (`score`)
+- `1` — `FAIL` / `REJECTED` (`promote`) / canary missed, mismatched, or `OVER_REJECTED` / known dead-end (`dead-ends check`) / zero `PASS` (`compare`) / `REJECT` (`score`) / one or more `FAIL` checks (`doctor`)
+- `2` — `ERROR` (invalid contract, security violation, TOCTOU mismatch/drift, reconcile conflict, query budget exceeded, canary hunk drift, unavailable sandbox, malformed arguments, missing ref/replicates, unapplicable diff, infrastructure error)

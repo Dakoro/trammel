@@ -23,10 +23,14 @@ const (
 	StatusFail  = "FAIL"
 	StatusError = "ERROR"
 
-	CanaryCaught   = "CAUGHT"
-	CanaryMissed   = "MISSED"
-	CanaryMismatch = "MISMATCH"
-	CanaryError    = "ERROR"
+	CanaryCaught       = "CAUGHT"
+	CanaryPass         = "PASS"
+	CanaryMissed       = "MISSED"
+	CanaryMismatch     = "MISMATCH"
+	CanaryOverRejected = "OVER_REJECTED"
+	CanaryError        = "ERROR"
+
+	ReasonCanaryHunkDrift = "canary.hunk_drift"
 
 	BaselineSkipped = "SKIPPED"
 	BaselineCached  = "PASS (cached)"
@@ -115,11 +119,13 @@ type VerifyFunc func(ctx context.Context, c *contract.Contract, rawDiff []byte) 
 type Result struct {
 	Name           string   `json:"name"`
 	Status         string   `json:"status"`
-	ExpectGateFail string   `json:"expect_gate_fail"`
+	Expect         string   `json:"expect,omitempty"`
+	ExpectGateFail string   `json:"expect_gate_fail,omitempty"`
 	ExpectRuleID   string   `json:"expect_rule_id,omitempty"`
 	ActualVerdict  string   `json:"actual_verdict"`
 	ActualGateFail string   `json:"actual_gate_fail,omitempty"`
 	ActualRuleIDs  []string `json:"actual_rule_ids,omitempty"`
+	Reason         string   `json:"reason,omitempty"`
 	Message        string   `json:"message,omitempty"`
 	DurationMS     int64    `json:"duration_ms"`
 }
@@ -352,7 +358,7 @@ func RunWithOptions(ctx context.Context, c *contract.Contract, verifyFn VerifyFu
 				if rep.Error == "" {
 					rep.Error = fmt.Sprintf("canary %q error: %s", res.Name, res.Message)
 				}
-			case CanaryMissed, CanaryMismatch:
+			case CanaryMissed, CanaryMismatch, CanaryOverRejected:
 				if rep.Status == StatusPass {
 					rep.Status = StatusFail
 				}
@@ -367,6 +373,7 @@ func executeCanary(ctx context.Context, c *contract.Contract, baseSHA string, cn
 	start := time.Now()
 	res := Result{
 		Name:           cn.Name,
+		Expect:         cn.Expect,
 		ExpectGateFail: cn.ExpectGateFail,
 		ExpectRuleID:   cn.ExpectRuleID,
 	}
@@ -383,7 +390,12 @@ func executeCanary(ctx context.Context, c *contract.Contract, baseSHA string, cn
 	if mutErr != nil {
 		res.Status = CanaryError
 		res.ActualVerdict = report.VerdictError
-		res.Message = fmt.Sprintf("build mutation diff: %v", mutErr)
+		if gitwt.IsHunkDrift(mutErr) {
+			res.Reason = ReasonCanaryHunkDrift
+			res.Message = fmt.Sprintf("canary %q: %v", cn.Name, mutErr)
+		} else {
+			res.Message = fmt.Sprintf("build mutation diff: %v", mutErr)
+		}
 		res.DurationMS = time.Since(start).Milliseconds()
 		return res
 	}
@@ -398,6 +410,26 @@ func executeCanary(ctx context.Context, c *contract.Contract, baseSHA string, cn
 			res.Message = vErr.Error()
 		} else {
 			res.Message = verdict.Error
+		}
+		return res
+	}
+
+	// Positive canary (expect = "PASS"): valid variant must pass all gates.
+	if cn.EffectiveExpect() == contract.CanaryExpectPass {
+		res.Expect = contract.CanaryExpectPass
+		if verdict.Status == report.VerdictPass {
+			res.Status = CanaryPass
+			res.Message = "passed all gates as expected"
+			return res
+		}
+		actualGate, ruleIDs := firstFailedGate(verdict)
+		res.ActualGateFail = actualGate
+		res.ActualRuleIDs = ruleIDs
+		res.Status = CanaryOverRejected
+		if len(ruleIDs) > 0 {
+			res.Message = fmt.Sprintf("valid variant over-rejected by gate %q (rules: %v)", actualGate, ruleIDs)
+		} else {
+			res.Message = fmt.Sprintf("valid variant over-rejected by gate %q", actualGate)
 		}
 		return res
 	}
@@ -433,10 +465,15 @@ func executeCanary(ctx context.Context, c *contract.Contract, baseSHA string, cn
 }
 
 // BuildMutationDiff constructs a unified git diff for a canary mutation inside
-// a disposable worktree without ever touching repoDir.
+// a disposable worktree without ever touching repoDir. For patch mutations,
+// strict zero-drift hunk anchoring is enforced against baseSHA.
 func BuildMutationDiff(ctx context.Context, repoDir, baseSHA string, m contract.Mutation) ([]byte, error) {
 	if m.Kind == contract.MutationPatch {
-		return []byte(m.Content), nil
+		rawPatch := []byte(m.Content)
+		if err := gitwt.VerifyPatchNoHunkDrift(ctx, repoDir, baseSHA, rawPatch); err != nil {
+			return nil, err
+		}
+		return rawPatch, nil
 	}
 
 	if err := contract.ValidateSafeRelPath(m.Path); err != nil {
@@ -540,7 +577,10 @@ func runGitSimple(ctx context.Context, dir string, args ...string) error {
 }
 
 func runGitOutput(ctx context.Context, dir string, args ...string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir}, args...)...)
+	fullArgs := make([]string, 0, len(args)+4)
+	fullArgs = append(fullArgs, "-C", dir, "-c", "core.hooksPath=/dev/null")
+	fullArgs = append(fullArgs, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Env = gitEnv()
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -597,7 +637,9 @@ func FormatHuman(r Report) string {
 		b.WriteString("\nCanaries:\n")
 		for _, c := range r.Canaries {
 			expect := c.ExpectGateFail
-			if c.ExpectRuleID != "" {
+			if c.Expect == contract.CanaryExpectPass {
+				expect = contract.CanaryExpectPass
+			} else if c.ExpectRuleID != "" {
 				expect += ":" + c.ExpectRuleID
 			}
 			fmt.Fprintf(&b, "  [%s] %s (expect %s, %dms) — %s\n",

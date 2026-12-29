@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	currentSchemaVersion = 3
+	currentSchemaVersion = 4
 	maxCounterexampleLen = 1024
 
 	PromotionStatusInFlight            = "IN_FLIGHT"
@@ -142,11 +142,15 @@ type DeadEnd struct {
 	Harness        string `json:"harness,omitempty"`
 	TaskID         string `json:"task_id,omitempty"`
 	Occurrences    int    `json:"occurrences"`
+	FilesJSON      string `json:"files_json,omitempty"`
+	ErrorCode      string `json:"error_code,omitempty"`
 }
 
 // DeadEndFilter narrows dead-end queries.
 type DeadEndFilter struct {
 	ContractSHA string
+	BaseSHA     string
+	Since       string // Canonical RFC3339 UTC lower bound on created_at (>=).
 	Model       string
 	Harness     string
 	Gate        string
@@ -299,6 +303,30 @@ func (s *Store) SchemaVersion() (int, error) {
 		return 0, nil
 	}
 	return int(v.Int64), nil
+}
+
+// CheckIntegrity executes `PRAGMA integrity_check;` and reports whether the
+// SQLite database returned strictly ["ok"]. Safe on read-only stores.
+func (s *Store) CheckIntegrity() (bool, []string, error) {
+	rows, err := s.db.Query("PRAGMA integrity_check;")
+	if err != nil {
+		return false, nil, fmt.Errorf("PRAGMA integrity_check: %w", err)
+	}
+	defer rows.Close()
+
+	var results []string
+	for rows.Next() {
+		var line string
+		if err := rows.Scan(&line); err != nil {
+			return false, nil, fmt.Errorf("scan integrity_check: %w", err)
+		}
+		results = append(results, line)
+	}
+	if err := rows.Err(); err != nil {
+		return false, nil, fmt.Errorf("iterate integrity_check: %w", err)
+	}
+	ok := len(results) == 1 && results[0] == "ok"
+	return ok, results, nil
 }
 
 func isSQLiteBusy(err error) bool {
@@ -553,6 +581,33 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 			3, time.Now().UTC().Format(time.RFC3339),
 		); err != nil {
 			return fmt.Errorf("record migration v3: %w", err)
+		}
+	}
+
+	if curVersion < 4 {
+		deCols, err := s.tableColumns("dead_ends")
+		if err != nil {
+			return fmt.Errorf("inspect dead_ends columns for v4: %w", err)
+		}
+		alterCols := []struct {
+			name string
+			ddl  string
+		}{
+			{"files_json", "ALTER TABLE dead_ends ADD COLUMN files_json TEXT NOT NULL DEFAULT '[]';"},
+			{"error_code", "ALTER TABLE dead_ends ADD COLUMN error_code TEXT NOT NULL DEFAULT '';"},
+		}
+		for _, col := range alterCols {
+			if !deCols[col.name] {
+				if _, err := s.db.Exec(col.ddl); err != nil {
+					return fmt.Errorf("apply migration v4 add dead_ends.%s: %w", col.name, err)
+				}
+			}
+		}
+		if _, err := s.db.Exec(
+			"INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+			4, time.Now().UTC().Format(time.RFC3339),
+		); err != nil {
+			return fmt.Errorf("record migration v4: %w", err)
 		}
 	}
 
@@ -872,6 +927,8 @@ func BuildDeadEndFromVerdict(publicVerdict report.Verdict, prov Provenance) (Dea
 		Harness:        prov.Harness,
 		TaskID:         prov.TaskID,
 		Occurrences:    1,
+		FilesJSON:      EncodeDeadEndFiles(publicVerdict.TouchedFiles),
+		ErrorCode:      DeriveDeadEndErrorCode(failedGate.Name, ruleID, failedGate),
 	}
 	return SanitizeDeadEnd(de), true
 }
@@ -935,12 +992,19 @@ func (s *Store) UpsertDeadEnd(de DeadEnd) (int64, error) {
 	if de.CreatedAt == "" {
 		de.CreatedAt = time.Now().UTC().Format(time.RFC3339)
 	}
+	if strings.TrimSpace(de.FilesJSON) == "" {
+		de.FilesJSON = "[]"
+	}
+	if strings.TrimSpace(de.ErrorCode) == "" {
+		de.ErrorCode = DeriveDeadEndErrorCode(de.FailedGate, de.RuleID, nil)
+	}
 
 	_, err := s.db.Exec(`
 INSERT INTO dead_ends (
 	created_at, contract_name, contract_sha256, base_sha, diff_sha256,
-	failed_gate, rule_id, summary, counterexample, model, harness, task_id, occurrences
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+	failed_gate, rule_id, summary, counterexample, model, harness, task_id, occurrences,
+	files_json, error_code
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
 ON CONFLICT(contract_sha256, base_sha, diff_sha256) DO UPDATE SET
 	occurrences = dead_ends.occurrences + 1,
 	created_at = excluded.created_at,
@@ -950,9 +1014,12 @@ ON CONFLICT(contract_sha256, base_sha, diff_sha256) DO UPDATE SET
 	counterexample = excluded.counterexample,
 	model = CASE WHEN excluded.model != '' THEN excluded.model ELSE dead_ends.model END,
 	harness = CASE WHEN excluded.harness != '' THEN excluded.harness ELSE dead_ends.harness END,
-	task_id = CASE WHEN excluded.task_id != '' THEN excluded.task_id ELSE dead_ends.task_id END`,
+	task_id = CASE WHEN excluded.task_id != '' THEN excluded.task_id ELSE dead_ends.task_id END,
+	files_json = CASE WHEN excluded.files_json != '[]' THEN excluded.files_json ELSE dead_ends.files_json END,
+	error_code = CASE WHEN excluded.error_code != '' THEN excluded.error_code ELSE dead_ends.error_code END`,
 		de.CreatedAt, de.ContractName, de.ContractSHA256, de.BaseSHA, de.DiffSHA256,
 		de.FailedGate, de.RuleID, de.Summary, de.Counterexample, de.Model, de.Harness, de.TaskID,
+		de.FilesJSON, de.ErrorCode,
 	)
 	if err != nil {
 		return 0, fmt.Errorf("upsert dead_end: %w", err)
@@ -977,6 +1044,14 @@ func (s *Store) ListDeadEnds(f DeadEndFilter) ([]DeadEnd, error) {
 		where = append(where, "contract_sha256 = ?")
 		args = append(args, f.ContractSHA)
 	}
+	if f.BaseSHA != "" {
+		where = append(where, "base_sha = ?")
+		args = append(args, f.BaseSHA)
+	}
+	if f.Since != "" {
+		where = append(where, "created_at >= ?")
+		args = append(args, f.Since)
+	}
 	if f.Model != "" {
 		where = append(where, "model = ?")
 		args = append(args, f.Model)
@@ -994,10 +1069,14 @@ func (s *Store) ListDeadEnds(f DeadEndFilter) ([]DeadEnd, error) {
 		args = append(args, f.TaskID)
 	}
 
-	query := `
-SELECT id, created_at, contract_name, contract_sha256, base_sha, diff_sha256,
-       failed_gate, rule_id, summary, counterexample, model, harness, task_id, occurrences
-FROM dead_ends`
+	hasV4Cols := s.deadEndsHasV4Columns()
+	selectCols := `id, created_at, contract_name, contract_sha256, base_sha, diff_sha256,
+       failed_gate, rule_id, summary, counterexample, model, harness, task_id, occurrences`
+	if hasV4Cols {
+		selectCols += `, files_json, error_code`
+	}
+
+	query := "SELECT " + selectCols + " FROM dead_ends"
 	if len(where) > 0 {
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
@@ -1016,11 +1095,21 @@ FROM dead_ends`
 	out := make([]DeadEnd, 0)
 	for rows.Next() {
 		var de DeadEnd
-		if err := rows.Scan(
-			&de.ID, &de.CreatedAt, &de.ContractName, &de.ContractSHA256, &de.BaseSHA, &de.DiffSHA256,
-			&de.FailedGate, &de.RuleID, &de.Summary, &de.Counterexample, &de.Model, &de.Harness, &de.TaskID, &de.Occurrences,
-		); err != nil {
-			return nil, fmt.Errorf("scan dead_end: %w", err)
+		var scanErr error
+		if hasV4Cols {
+			scanErr = rows.Scan(
+				&de.ID, &de.CreatedAt, &de.ContractName, &de.ContractSHA256, &de.BaseSHA, &de.DiffSHA256,
+				&de.FailedGate, &de.RuleID, &de.Summary, &de.Counterexample, &de.Model, &de.Harness, &de.TaskID, &de.Occurrences,
+				&de.FilesJSON, &de.ErrorCode,
+			)
+		} else {
+			scanErr = rows.Scan(
+				&de.ID, &de.CreatedAt, &de.ContractName, &de.ContractSHA256, &de.BaseSHA, &de.DiffSHA256,
+				&de.FailedGate, &de.RuleID, &de.Summary, &de.Counterexample, &de.Model, &de.Harness, &de.TaskID, &de.Occurrences,
+			)
+		}
+		if scanErr != nil {
+			return nil, fmt.Errorf("scan dead_end: %w", scanErr)
 		}
 		out = append(out, SanitizeDeadEnd(de))
 	}
@@ -1030,16 +1119,37 @@ FROM dead_ends`
 	return out, nil
 }
 
+func (s *Store) deadEndsHasV4Columns() bool {
+	cols, err := s.tableColumns("dead_ends")
+	if err != nil {
+		return false
+	}
+	return cols["files_json"] && cols["error_code"]
+}
+
 // GetDeadEnd retrieves a single dead-end by primary key ID.
 func (s *Store) GetDeadEnd(id int64) (DeadEnd, bool, error) {
 	var de DeadEnd
-	err := s.db.QueryRow(`
+	var err error
+	if s.deadEndsHasV4Columns() {
+		err = s.db.QueryRow(`
+SELECT id, created_at, contract_name, contract_sha256, base_sha, diff_sha256,
+       failed_gate, rule_id, summary, counterexample, model, harness, task_id, occurrences,
+       files_json, error_code
+FROM dead_ends WHERE id = ?`, id).Scan(
+			&de.ID, &de.CreatedAt, &de.ContractName, &de.ContractSHA256, &de.BaseSHA, &de.DiffSHA256,
+			&de.FailedGate, &de.RuleID, &de.Summary, &de.Counterexample, &de.Model, &de.Harness, &de.TaskID, &de.Occurrences,
+			&de.FilesJSON, &de.ErrorCode,
+		)
+	} else {
+		err = s.db.QueryRow(`
 SELECT id, created_at, contract_name, contract_sha256, base_sha, diff_sha256,
        failed_gate, rule_id, summary, counterexample, model, harness, task_id, occurrences
 FROM dead_ends WHERE id = ?`, id).Scan(
-		&de.ID, &de.CreatedAt, &de.ContractName, &de.ContractSHA256, &de.BaseSHA, &de.DiffSHA256,
-		&de.FailedGate, &de.RuleID, &de.Summary, &de.Counterexample, &de.Model, &de.Harness, &de.TaskID, &de.Occurrences,
-	)
+			&de.ID, &de.CreatedAt, &de.ContractName, &de.ContractSHA256, &de.BaseSHA, &de.DiffSHA256,
+			&de.FailedGate, &de.RuleID, &de.Summary, &de.Counterexample, &de.Model, &de.Harness, &de.TaskID, &de.Occurrences,
+		)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return DeadEnd{}, false, nil
 	}
@@ -1052,16 +1162,32 @@ FROM dead_ends WHERE id = ?`, id).Scan(
 // FindDeadEnd looks up a dead-end by its unique (contract_sha256, base_sha, diff_sha256) tuple.
 func (s *Store) FindDeadEnd(contractSHA, baseSHA, diffSHA string) (DeadEnd, bool, error) {
 	var de DeadEnd
-	err := s.db.QueryRow(`
+	var err error
+	if s.deadEndsHasV4Columns() {
+		err = s.db.QueryRow(`
+SELECT id, created_at, contract_name, contract_sha256, base_sha, diff_sha256,
+       failed_gate, rule_id, summary, counterexample, model, harness, task_id, occurrences,
+       files_json, error_code
+FROM dead_ends
+WHERE contract_sha256 = ? AND base_sha = ? AND diff_sha256 = ?`,
+			contractSHA, baseSHA, diffSHA,
+		).Scan(
+			&de.ID, &de.CreatedAt, &de.ContractName, &de.ContractSHA256, &de.BaseSHA, &de.DiffSHA256,
+			&de.FailedGate, &de.RuleID, &de.Summary, &de.Counterexample, &de.Model, &de.Harness, &de.TaskID, &de.Occurrences,
+			&de.FilesJSON, &de.ErrorCode,
+		)
+	} else {
+		err = s.db.QueryRow(`
 SELECT id, created_at, contract_name, contract_sha256, base_sha, diff_sha256,
        failed_gate, rule_id, summary, counterexample, model, harness, task_id, occurrences
 FROM dead_ends
 WHERE contract_sha256 = ? AND base_sha = ? AND diff_sha256 = ?`,
-		contractSHA, baseSHA, diffSHA,
-	).Scan(
-		&de.ID, &de.CreatedAt, &de.ContractName, &de.ContractSHA256, &de.BaseSHA, &de.DiffSHA256,
-		&de.FailedGate, &de.RuleID, &de.Summary, &de.Counterexample, &de.Model, &de.Harness, &de.TaskID, &de.Occurrences,
-	)
+			contractSHA, baseSHA, diffSHA,
+		).Scan(
+			&de.ID, &de.CreatedAt, &de.ContractName, &de.ContractSHA256, &de.BaseSHA, &de.DiffSHA256,
+			&de.FailedGate, &de.RuleID, &de.Summary, &de.Counterexample, &de.Model, &de.Harness, &de.TaskID, &de.Occurrences,
+		)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return DeadEnd{}, false, nil
 	}
@@ -1510,48 +1636,10 @@ ON CONFLICT(contract_sha256, base_sha, task_id, metric_id) DO UPDATE SET
 	return nil
 }
 
-// FormatDeadEndsMarkdown renders a sanitized markdown brief of dead-ends suitable
-// for prompt injection, CLI export, and MCP responses.
+// FormatDeadEndsMarkdown renders a strictly typed, bounded markdown brief of
+// dead-ends suitable for prompt injection, CLI export, and MCP responses.
 func FormatDeadEndsMarkdown(items []DeadEnd) string {
-	var b strings.Builder
-	fmt.Fprintf(&b, "## Known Dead-Ends (%d)\n\n", len(items))
-	if len(items) == 0 {
-		b.WriteString("No recorded dead-ends.\n")
-		return b.String()
-	}
-	b.WriteString("Avoid repeating these previously rejected approaches:\n\n")
-	for _, de := range items {
-		de = SanitizeDeadEnd(de)
-		var tags []string
-		tags = append(tags, fmt.Sprintf("gate: `%s`", de.FailedGate))
-		if de.RuleID != "" {
-			tags = append(tags, fmt.Sprintf("rule: `%s`", de.RuleID))
-		}
-		diffShort := de.DiffSHA256
-		if len(diffShort) > 12 {
-			diffShort = diffShort[:12]
-		}
-		tags = append(tags, fmt.Sprintf("diff: `%s`", diffShort))
-		tags = append(tags, fmt.Sprintf("seen: %dx", de.Occurrences))
-		if de.Model != "" {
-			tags = append(tags, fmt.Sprintf("model: `%s`", de.Model))
-		}
-		if de.Harness != "" {
-			tags = append(tags, fmt.Sprintf("harness: `%s`", de.Harness))
-		}
-		if de.TaskID != "" {
-			tags = append(tags, fmt.Sprintf("task: `%s`", de.TaskID))
-		}
-		fmt.Fprintf(&b, "- **#%d** (%s) — %s\n", de.ID, strings.Join(tags, ", "), de.Summary)
-		if de.Counterexample != "" && de.FailedGate != contract.GateHeldOut {
-			compact := strings.ReplaceAll(strings.TrimSpace(de.Counterexample), "\n", " | ")
-			if len(compact) > 240 {
-				compact = compact[:240] + "..."
-			}
-			fmt.Fprintf(&b, "  - Counterexample: `%s`\n", strings.ReplaceAll(compact, "`", "'"))
-		}
-	}
-	return b.String()
+	return FormatDeadEndsExportMarkdown(BuildExportedDeadEnds(items, nil))
 }
 
 func newUUIDv4() (string, error) {

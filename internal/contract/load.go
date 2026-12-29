@@ -276,8 +276,21 @@ func validateAndFinalize(c *Contract) error {
 		}
 		canaryNames[cn.Name] = struct{}{}
 
-		if !ValidGateName(cn.ExpectGateFail) {
-			return fmt.Errorf("canaries[%q]: invalid expect_gate_fail %q", cn.Name, cn.ExpectGateFail)
+		if !ValidCanaryExpect(cn.Expect) {
+			return fmt.Errorf("canaries[%q]: expect must be %q or %q (got %q)",
+				cn.Name, CanaryExpectFail, CanaryExpectPass, cn.Expect)
+		}
+		if cn.Expect == CanaryExpectPass {
+			if strings.TrimSpace(cn.ExpectGateFail) != "" {
+				return fmt.Errorf("canaries[%q]: expect_gate_fail must be empty when expect is %q", cn.Name, CanaryExpectPass)
+			}
+			if strings.TrimSpace(cn.ExpectRuleID) != "" {
+				return fmt.Errorf("canaries[%q]: expect_rule_id must be empty when expect is %q", cn.Name, CanaryExpectPass)
+			}
+		} else {
+			if !ValidGateName(cn.ExpectGateFail) {
+				return fmt.Errorf("canaries[%q]: invalid expect_gate_fail %q", cn.Name, cn.ExpectGateFail)
+			}
 		}
 		if err := validateMutation(cn.Name, cn.Mutation); err != nil {
 			return err
