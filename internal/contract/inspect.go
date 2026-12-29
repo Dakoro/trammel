@@ -196,11 +196,15 @@ func (p PublicInspection) FormatHuman() string {
 	}
 	fmt.Fprintf(&b, "  static.commands: %d command(s)\n", len(p.Gates.Static.Commands))
 	for _, cmd := range p.Gates.Static.Commands {
+		var attrs []string
+		attrs = append(attrs, fmt.Sprintf("timeout=%s", cmd.Timeout.Effective()))
 		if cmd.Severity != "" {
-			fmt.Fprintf(&b, "    - %s (timeout=%s, severity=%s)\n", cmd.ID, cmd.Timeout.Effective(), cmd.Severity)
-		} else {
-			fmt.Fprintf(&b, "    - %s (timeout=%s)\n", cmd.ID, cmd.Timeout.Effective())
+			attrs = append(attrs, fmt.Sprintf("severity=%s", cmd.Severity))
 		}
+		if cmd.OutputFormat != "" {
+			attrs = append(attrs, fmt.Sprintf("output_format=%s", cmd.OutputFormat))
+		}
+		fmt.Fprintf(&b, "    - %s (%s)\n", cmd.ID, strings.Join(attrs, ", "))
 	}
 	fmt.Fprintf(&b, "  frozen:          %d command(s)\n", len(p.Gates.Frozen))
 	for _, cmd := range p.Gates.Frozen {

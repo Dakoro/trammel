@@ -64,6 +64,28 @@ func ResolveRef(ctx context.Context, repoDir, ref string) (string, error) {
 	return sha, nil
 }
 
+// CommitExists reports whether sha resolves to a commit object in repoDir using
+// `git cat-file -e <sha>^{commit}` with LC_ALL=C and GIT_TERMINAL_PROMPT=0.
+func CommitExists(ctx context.Context, repoDir, sha string) (bool, error) {
+	if !isHexSHA(sha) {
+		return false, nil
+	}
+	_, err := runGit(ctx, repoDir, nil, "cat-file", "-e", sha+"^{commit}")
+	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return false, nil
+		}
+		// git cat-file -e returns exit status 128 if repoDir is not a git repo,
+		// or exit status 1 when the object does not exist.
+		if strings.Contains(err.Error(), "Not a valid object name") || strings.Contains(err.Error(), "exit status 1") {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 // CreateWorktree creates an isolated detached git worktree at baseSHA without
 // mutating repoDir's working tree, index, or branches.
 func CreateWorktree(ctx context.Context, repoDir, baseSHA string) (*Worktree, error) {

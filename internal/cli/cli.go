@@ -104,6 +104,10 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runScore(args[1:], stdout, stderr)
 	case "promote":
 		return runPromote(ctx, args[1:], stdin, stdout, stderr)
+	case "keygen":
+		return runKeygen(args[1:], stdout, stderr)
+	case "receipt":
+		return runReceipt(ctx, args[1:], stdout, stderr)
 	case "escalate":
 		return runEscalate(ctx, args[1:], stdout, stderr)
 	case "doctor":
@@ -134,7 +138,9 @@ Usage:
   trammel dead-ends [--db <host-sqlite>] [--format human|json] (list | show <id> | check | export) [options]
   trammel compare --contract <path> --db <host-sqlite> --candidate <spec> [...] [--sandbox local|docker|openshell] [options]
   trammel compare --db <host-sqlite> --from-db (--contract <path> | --contract-sha <sha>) [--base-sha <sha>] [--task-id <id>] [--format human|json]
-  trammel promote --contract <path> (--diff <file|-> | --branch <ref> | --run-id <id>) [--repo <dir>] [--target-branch <branch>] [--expect-base-sha <sha>] [--expect-contract-sha <sha>] [--db <host-sqlite>] [--mode apply|commit|ff-merge] [--commit-message <msg>] [--disclosure opaque|summary|ladder|full] [--task-id <id>] [--max-held-out-queries <N>] [--audit-log <host-path>] [--sandbox local|docker|openshell] [--dry-run] [--format human|json]
+  trammel promote --contract <path> (--diff <file|-> | --branch <ref> | --run-id <id>) [--repo <dir>] [--target-branch <branch>] [--expect-base-sha <sha>] [--expect-contract-sha <sha>] [--db <host-sqlite>] [--mode apply|commit|ff-merge] [--commit-message <msg>] [--sign-key <host.pem> --receipt-out <path.intoto.json>] [--disclosure opaque|summary|ladder|full] [--task-id <id>] [--max-held-out-queries <N>] [--audit-log <host-path>] [--sandbox local|docker|openshell] [--dry-run] [--format human|json]
+  trammel keygen --out-private <host.pem> --out-public <host.pub.pem> [--repo <dir>] [--format human|json]
+  trammel receipt verify --receipt <path.intoto.json> --pub-key <host.pub.pem> [--repo <dir>] [--expect-commit <sha>] [--expect-contract-sha <sha>] [--format human|json]
   trammel escalate --contract <path> --reason <spec_conflict|insufficient_spec|env_defect> --evidence-file <path> --out <host-escalations.jsonl> [--repo <dir>] [--base <ref>] [--task-id <id>] [--model <m>] [--harness <h>] [--format human|json]
   trammel doctor [--contract <path>] [--db <host-sqlite>] [--repo <dir>] [--reconcile] [--format human|json]
   trammel mcp serve --readonly --contract <path> [--db <host-sqlite>] [--repo <dir>] [--mcp-audit-log <host-jsonl>] [--transport stdio]

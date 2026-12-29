@@ -50,6 +50,9 @@ const (
 	SeverityBlocking = "blocking"
 	SeverityAdvisory = "advisory"
 
+	StaticOutputText  = "text"
+	StaticOutputSARIF = "sarif"
+
 	CanaryExpectFail = "FAIL"
 	CanaryExpectPass = "PASS"
 )
@@ -210,10 +213,11 @@ type RegexRule struct {
 }
 
 type StaticCommand struct {
-	ID       string   `toml:"id" json:"id"`
-	Cmd      []string `toml:"cmd" json:"cmd"`
-	Timeout  Duration `toml:"timeout" json:"timeout"`
-	Severity string   `toml:"severity" json:"severity,omitempty"`
+	ID           string   `toml:"id" json:"id"`
+	Cmd          []string `toml:"cmd" json:"cmd"`
+	Timeout      Duration `toml:"timeout" json:"timeout"`
+	Severity     string   `toml:"severity" json:"severity,omitempty"`
+	OutputFormat string   `toml:"output_format" json:"output_format,omitempty"`
 }
 
 type CommandRule struct {
@@ -364,6 +368,11 @@ func ValidSeverity(s string) bool {
 // IsAdvisorySeverity reports whether s marks a non-blocking advisory static rule.
 func IsAdvisorySeverity(s string) bool {
 	return s == SeverityAdvisory
+}
+
+// ValidStaticOutputFormat reports whether f is a valid static command output_format ("" defaults to text).
+func ValidStaticOutputFormat(f string) bool {
+	return f == "" || f == StaticOutputText || f == StaticOutputSARIF
 }
 
 // HasRepoPlaceholder reports whether s references the host-only ${REPO} placeholder.

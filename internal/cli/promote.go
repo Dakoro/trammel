@@ -37,8 +37,16 @@ func runPromote(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	commitMessage := fs.String("commit-message", "", "commit message for --mode commit (defaults to 'trammel promote: <contract> (<diff_sha>)')")
 	disclosureFlag := fs.String("disclosure", "", "held-out disclosure level: opaque|summary|ladder|full")
 	taskID := fs.String("task-id", "", "provenance: task identifier (required when held_out query budget is active)")
+	model := fs.String("model", "", "provenance: model identifier")
+	harness := fs.String("harness", "", "provenance: agent harness identifier")
+	harnessVersion := fs.String("harness-version", "", "provenance: agent harness version")
+	tokensIn := fs.Int("tokens-in", 0, "provenance: input token count")
+	tokensOut := fs.Int("tokens-out", 0, "provenance: output token count")
+	costUSD := fs.Float64("cost-usd", 0, "provenance: estimated run cost in USD")
 	maxHeldOutQueries := fs.Int("max-held-out-queries", 0, "override maximum distinct held-out queries per task (>0)")
 	auditLog := fs.String("audit-log", "", "host-side JSONL audit log path")
+	signKey := fs.String("sign-key", "", "host-side PKCS#8 Ed25519 private key PEM for signing an in-toto DSSE receipt (commit/ff-merge only)")
+	receiptOut := fs.String("receipt-out", "", "host-side output path for signed DSSE in-toto receipt (.intoto.json)")
 	sandboxFlag := fs.String("sandbox", "", "sandbox runner override: local|docker|openshell")
 	dryRun := fs.Bool("dry-run", false, "run precheck, fresh verify, and lock checks without modifying the repository")
 	format := fs.String("format", "human", "output format: human|json")
@@ -79,8 +87,17 @@ func runPromote(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		CommitMessage:     *commitMessage,
 		Disclosure:        *disclosureFlag,
 		TaskID:            *taskID,
+		Model:             *model,
+		Harness:           *harness,
+		HarnessVersion:    *harnessVersion,
+		TokensIn:          *tokensIn,
+		TokensOut:         *tokensOut,
+		CostUSD:           *costUSD,
 		MaxHeldOutQueries: *maxHeldOutQueries,
 		AuditLog:          *auditLog,
+		SignKeyPath:       *signKey,
+		ReceiptOutPath:    *receiptOut,
+		TrammelVersion:    Version,
 		DryRun:            *dryRun,
 		Stdin:             stdin,
 		VerifyWithContext: func(vctx context.Context, c *contract.Contract, rawDiff []byte, baseSHA, disclosure string, st *store.Store, tid string, maxQ int, aLog string) (report.Verdict, report.Verdict, error) {

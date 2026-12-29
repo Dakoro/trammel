@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	currentSchemaVersion = 4
+	currentSchemaVersion = 5
 	maxCounterexampleLen = 1024
 
 	PromotionStatusInFlight            = "IN_FLIGHT"
@@ -92,37 +92,45 @@ type HeldOutQuery struct {
 
 // Provenance holds optional caller metadata associated with a verification run.
 type Provenance struct {
-	Model   string
-	Harness string
-	TaskID  string
-	Label   string
+	Model          string
+	Harness        string
+	HarnessVersion string
+	TaskID         string
+	Label          string
+	TokensIn       int
+	TokensOut      int
+	CostUSD        float64
 }
 
 // RunRecord corresponds to one row in the `runs` table.
 type RunRecord struct {
-	ID                  string `json:"id"`
-	Timestamp           string `json:"timestamp"`
-	Command             string `json:"command"`
-	ContractName        string `json:"contract_name"`
-	ContractSHA256      string `json:"contract_sha256"`
-	BaseRef             string `json:"base_ref"`
-	BaseSHA             string `json:"base_sha"`
-	DiffSHA256          string `json:"diff_sha256"`
-	Stage               string `json:"stage"`
-	Disclosure          string `json:"disclosure"`
-	Status              string `json:"status"`
-	DurationMS          int64  `json:"duration_ms"`
-	FilesChanged        int    `json:"files_changed"`
-	LinesAdded          int    `json:"lines_added"`
-	LinesDeleted        int    `json:"lines_deleted"`
-	NetLOC              int    `json:"net_loc"`
-	Model               string `json:"model,omitempty"`
-	Harness             string `json:"harness,omitempty"`
-	TaskID              string `json:"task_id,omitempty"`
-	Label               string `json:"label,omitempty"`
-	MetricsJSON         string `json:"metrics_json,omitempty"`
-	VerdictJSON         string `json:"verdict_json"`
-	RedactedVerdictJSON string `json:"redacted_verdict_json"`
+	ID                  string  `json:"id"`
+	Timestamp           string  `json:"timestamp"`
+	Command             string  `json:"command"`
+	ContractName        string  `json:"contract_name"`
+	ContractSHA256      string  `json:"contract_sha256"`
+	BaseRef             string  `json:"base_ref"`
+	BaseSHA             string  `json:"base_sha"`
+	DiffSHA256          string  `json:"diff_sha256"`
+	Stage               string  `json:"stage"`
+	Disclosure          string  `json:"disclosure"`
+	Status              string  `json:"status"`
+	DurationMS          int64   `json:"duration_ms"`
+	FilesChanged        int     `json:"files_changed"`
+	LinesAdded          int     `json:"lines_added"`
+	LinesDeleted        int     `json:"lines_deleted"`
+	NetLOC              int     `json:"net_loc"`
+	Model               string  `json:"model,omitempty"`
+	Harness             string  `json:"harness,omitempty"`
+	HarnessVersion      string  `json:"harness_version,omitempty"`
+	TaskID              string  `json:"task_id,omitempty"`
+	Label               string  `json:"label,omitempty"`
+	TokensIn            int     `json:"tokens_in,omitempty"`
+	TokensOut           int     `json:"tokens_out,omitempty"`
+	CostUSD             float64 `json:"cost_usd,omitempty"`
+	MetricsJSON         string  `json:"metrics_json,omitempty"`
+	VerdictJSON         string  `json:"verdict_json"`
+	RedactedVerdictJSON string  `json:"redacted_verdict_json"`
 }
 
 // DeadEnd corresponds to one row in the `dead_ends` table.
@@ -611,6 +619,35 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 		}
 	}
 
+	if curVersion < 5 {
+		runCols, err := s.tableColumns("runs")
+		if err != nil {
+			return fmt.Errorf("inspect runs columns for v5: %w", err)
+		}
+		alterCols := []struct {
+			name string
+			ddl  string
+		}{
+			{"tokens_in", "ALTER TABLE runs ADD COLUMN tokens_in INTEGER NOT NULL DEFAULT 0;"},
+			{"tokens_out", "ALTER TABLE runs ADD COLUMN tokens_out INTEGER NOT NULL DEFAULT 0;"},
+			{"cost_usd", "ALTER TABLE runs ADD COLUMN cost_usd REAL NOT NULL DEFAULT 0;"},
+			{"harness_version", "ALTER TABLE runs ADD COLUMN harness_version TEXT NOT NULL DEFAULT '';"},
+		}
+		for _, col := range alterCols {
+			if !runCols[col.name] {
+				if _, err := s.db.Exec(col.ddl); err != nil {
+					return fmt.Errorf("apply migration v5 add runs.%s: %w", col.name, err)
+				}
+			}
+		}
+		if _, err := s.db.Exec(
+			"INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+			5, time.Now().UTC().Format(time.RFC3339),
+		); err != nil {
+			return fmt.Errorf("record migration v5: %w", err)
+		}
+	}
+
 	if _, err := s.db.Exec("COMMIT;"); err != nil {
 		return fmt.Errorf("commit migrations: %w", err)
 	}
@@ -664,13 +701,15 @@ INSERT INTO runs (
 	id, timestamp, command, contract_name, contract_sha256,
 	base_ref, base_sha, diff_sha256, stage, disclosure,
 	status, duration_ms, files_changed, lines_added, lines_deleted,
-	net_loc, model, harness, task_id, label,
+	net_loc, model, harness, harness_version, task_id, label,
+	tokens_in, tokens_out, cost_usd,
 	metrics_json, verdict_json, redacted_verdict_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		rec.ID, rec.Timestamp, rec.Command, rec.ContractName, rec.ContractSHA256,
 		rec.BaseRef, rec.BaseSHA, rec.DiffSHA256, rec.Stage, rec.Disclosure,
 		rec.Status, rec.DurationMS, rec.FilesChanged, rec.LinesAdded, rec.LinesDeleted,
-		rec.NetLOC, rec.Model, rec.Harness, rec.TaskID, rec.Label,
+		rec.NetLOC, rec.Model, rec.Harness, rec.HarnessVersion, rec.TaskID, rec.Label,
+		rec.TokensIn, rec.TokensOut, rec.CostUSD,
 		rec.MetricsJSON, rec.VerdictJSON, rec.RedactedVerdictJSON,
 	)
 	if err != nil {
@@ -679,22 +718,49 @@ INSERT INTO runs (
 	return rec.ID, nil
 }
 
+func (s *Store) runsHasV5Columns() bool {
+	cols, err := s.tableColumns("runs")
+	if err != nil {
+		return false
+	}
+	return cols["tokens_in"] && cols["tokens_out"] && cols["cost_usd"] && cols["harness_version"]
+}
+
 // GetRun retrieves a single run by its ID.
 func (s *Store) GetRun(id string) (RunRecord, bool, error) {
 	var rec RunRecord
-	err := s.db.QueryRow(`
+	var err error
+	if s.runsHasV5Columns() {
+		err = s.db.QueryRow(`
+SELECT id, timestamp, command, contract_name, contract_sha256,
+       base_ref, base_sha, diff_sha256, stage, disclosure,
+       status, duration_ms, files_changed, lines_added, lines_deleted,
+       net_loc, model, harness, harness_version, task_id, label,
+       tokens_in, tokens_out, cost_usd,
+       metrics_json, verdict_json, redacted_verdict_json
+FROM runs WHERE id = ?`, id).Scan(
+			&rec.ID, &rec.Timestamp, &rec.Command, &rec.ContractName, &rec.ContractSHA256,
+			&rec.BaseRef, &rec.BaseSHA, &rec.DiffSHA256, &rec.Stage, &rec.Disclosure,
+			&rec.Status, &rec.DurationMS, &rec.FilesChanged, &rec.LinesAdded, &rec.LinesDeleted,
+			&rec.NetLOC, &rec.Model, &rec.Harness, &rec.HarnessVersion, &rec.TaskID, &rec.Label,
+			&rec.TokensIn, &rec.TokensOut, &rec.CostUSD,
+			&rec.MetricsJSON, &rec.VerdictJSON, &rec.RedactedVerdictJSON,
+		)
+	} else {
+		err = s.db.QueryRow(`
 SELECT id, timestamp, command, contract_name, contract_sha256,
        base_ref, base_sha, diff_sha256, stage, disclosure,
        status, duration_ms, files_changed, lines_added, lines_deleted,
        net_loc, model, harness, task_id, label,
        metrics_json, verdict_json, redacted_verdict_json
 FROM runs WHERE id = ?`, id).Scan(
-		&rec.ID, &rec.Timestamp, &rec.Command, &rec.ContractName, &rec.ContractSHA256,
-		&rec.BaseRef, &rec.BaseSHA, &rec.DiffSHA256, &rec.Stage, &rec.Disclosure,
-		&rec.Status, &rec.DurationMS, &rec.FilesChanged, &rec.LinesAdded, &rec.LinesDeleted,
-		&rec.NetLOC, &rec.Model, &rec.Harness, &rec.TaskID, &rec.Label,
-		&rec.MetricsJSON, &rec.VerdictJSON, &rec.RedactedVerdictJSON,
-	)
+			&rec.ID, &rec.Timestamp, &rec.Command, &rec.ContractName, &rec.ContractSHA256,
+			&rec.BaseRef, &rec.BaseSHA, &rec.DiffSHA256, &rec.Stage, &rec.Disclosure,
+			&rec.Status, &rec.DurationMS, &rec.FilesChanged, &rec.LinesAdded, &rec.LinesDeleted,
+			&rec.NetLOC, &rec.Model, &rec.Harness, &rec.TaskID, &rec.Label,
+			&rec.MetricsJSON, &rec.VerdictJSON, &rec.RedactedVerdictJSON,
+		)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return RunRecord{}, false, nil
 	}
@@ -729,13 +795,22 @@ func (s *Store) ListRuns(f RunFilter) ([]RunRecord, error) {
 		args = append(args, f.TaskID)
 	}
 
-	query := `
-SELECT id, timestamp, command, contract_name, contract_sha256,
+	hasV5 := s.runsHasV5Columns()
+	selectCols := `id, timestamp, command, contract_name, contract_sha256,
        base_ref, base_sha, diff_sha256, stage, disclosure,
        status, duration_ms, files_changed, lines_added, lines_deleted,
        net_loc, model, harness, task_id, label,
-       metrics_json, verdict_json, redacted_verdict_json
-FROM runs`
+       metrics_json, verdict_json, redacted_verdict_json`
+	if hasV5 {
+		selectCols = `id, timestamp, command, contract_name, contract_sha256,
+       base_ref, base_sha, diff_sha256, stage, disclosure,
+       status, duration_ms, files_changed, lines_added, lines_deleted,
+       net_loc, model, harness, harness_version, task_id, label,
+       tokens_in, tokens_out, cost_usd,
+       metrics_json, verdict_json, redacted_verdict_json`
+	}
+
+	query := "SELECT " + selectCols + " FROM runs"
 	if len(where) > 0 {
 		query += " WHERE " + strings.Join(where, " AND ")
 	}
@@ -750,14 +825,27 @@ FROM runs`
 	out := make([]RunRecord, 0)
 	for rows.Next() {
 		var rec RunRecord
-		if err := rows.Scan(
-			&rec.ID, &rec.Timestamp, &rec.Command, &rec.ContractName, &rec.ContractSHA256,
-			&rec.BaseRef, &rec.BaseSHA, &rec.DiffSHA256, &rec.Stage, &rec.Disclosure,
-			&rec.Status, &rec.DurationMS, &rec.FilesChanged, &rec.LinesAdded, &rec.LinesDeleted,
-			&rec.NetLOC, &rec.Model, &rec.Harness, &rec.TaskID, &rec.Label,
-			&rec.MetricsJSON, &rec.VerdictJSON, &rec.RedactedVerdictJSON,
-		); err != nil {
-			return nil, fmt.Errorf("scan run: %w", err)
+		var scanErr error
+		if hasV5 {
+			scanErr = rows.Scan(
+				&rec.ID, &rec.Timestamp, &rec.Command, &rec.ContractName, &rec.ContractSHA256,
+				&rec.BaseRef, &rec.BaseSHA, &rec.DiffSHA256, &rec.Stage, &rec.Disclosure,
+				&rec.Status, &rec.DurationMS, &rec.FilesChanged, &rec.LinesAdded, &rec.LinesDeleted,
+				&rec.NetLOC, &rec.Model, &rec.Harness, &rec.HarnessVersion, &rec.TaskID, &rec.Label,
+				&rec.TokensIn, &rec.TokensOut, &rec.CostUSD,
+				&rec.MetricsJSON, &rec.VerdictJSON, &rec.RedactedVerdictJSON,
+			)
+		} else {
+			scanErr = rows.Scan(
+				&rec.ID, &rec.Timestamp, &rec.Command, &rec.ContractName, &rec.ContractSHA256,
+				&rec.BaseRef, &rec.BaseSHA, &rec.DiffSHA256, &rec.Stage, &rec.Disclosure,
+				&rec.Status, &rec.DurationMS, &rec.FilesChanged, &rec.LinesAdded, &rec.LinesDeleted,
+				&rec.NetLOC, &rec.Model, &rec.Harness, &rec.TaskID, &rec.Label,
+				&rec.MetricsJSON, &rec.VerdictJSON, &rec.RedactedVerdictJSON,
+			)
+		}
+		if scanErr != nil {
+			return nil, fmt.Errorf("scan run: %w", scanErr)
 		}
 		out = append(out, rec)
 	}
@@ -814,8 +902,12 @@ func (s *Store) RecordCommandRun(command string, fullVerdict, publicVerdict repo
 		NetLOC:              fullVerdict.DiffStats.NetLOC,
 		Model:               prov.Model,
 		Harness:             prov.Harness,
+		HarnessVersion:      prov.HarnessVersion,
 		TaskID:              prov.TaskID,
 		Label:               prov.Label,
+		TokensIn:            prov.TokensIn,
+		TokensOut:           prov.TokensOut,
+		CostUSD:             prov.CostUSD,
 		MetricsJSON:         metricsJSON,
 		VerdictJSON:         string(fullJSON),
 		RedactedVerdictJSON: string(redactedJSON),
@@ -1210,6 +1302,26 @@ func (s *Store) GetBaseline(contractSHA, baseSHA string) (status string, duratio
 		return "", 0, false, fmt.Errorf("select baseline_cache: %w", err)
 	}
 	return status, durationMS, true, nil
+}
+
+// GetBaselineVerifiedAt returns the RFC3339 verified_at timestamp for a PASS
+// baseline_cache entry matching (contract_sha256, base_sha), if present.
+func (s *Store) GetBaselineVerifiedAt(contractSHA, baseSHA string) (string, bool, error) {
+	var status, verifiedAt string
+	err := s.db.QueryRow(
+		"SELECT status, verified_at FROM baseline_cache WHERE contract_sha256 = ? AND base_sha = ?",
+		contractSHA, baseSHA,
+	).Scan(&status, &verifiedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, fmt.Errorf("select baseline_cache verified_at: %w", err)
+	}
+	if status != report.VerdictPass || strings.TrimSpace(verifiedAt) == "" {
+		return "", false, nil
+	}
+	return verifiedAt, true, nil
 }
 
 // PutBaseline inserts or updates a cached baseline verification result.

@@ -466,8 +466,12 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	sandboxFlag := fs.String("sandbox", "", "sandbox runner override: local|docker|openshell")
 	model := fs.String("model", "", "provenance: model identifier")
 	harness := fs.String("harness", "", "provenance: agent harness identifier")
+	harnessVersion := fs.String("harness-version", "", "provenance: agent harness version")
 	taskID := fs.String("task-id", "", "provenance: task identifier")
 	label := fs.String("label", "", "provenance: optional run label")
+	tokensIn := fs.Int("tokens-in", 0, "provenance: input token count")
+	tokensOut := fs.Int("tokens-out", 0, "provenance: output token count")
+	costUSD := fs.Float64("cost-usd", 0, "provenance: estimated run cost in USD")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -501,6 +505,9 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	}
 	if *sandboxFlag != "" && !contract.ValidSandboxDriver(*sandboxFlag) {
 		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--sandbox must be local, docker, or openshell (got %q)", *sandboxFlag))
+	}
+	if *tokensIn < 0 || *tokensOut < 0 || *costUSD < 0 {
+		return emitError(jsonMode, stdout, stderr, "--tokens-in, --tokens-out, and --cost-usd cannot be negative")
 	}
 
 	inputCount := 0
@@ -606,10 +613,14 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 
 	if st != nil {
 		if _, err := st.RecordVerifyRun(fullVerdict, publicVerdict, store.Provenance{
-			Model:   *model,
-			Harness: *harness,
-			TaskID:  *taskID,
-			Label:   *label,
+			Model:          *model,
+			Harness:        *harness,
+			HarnessVersion: *harnessVersion,
+			TaskID:         *taskID,
+			Label:          *label,
+			TokensIn:       *tokensIn,
+			TokensOut:      *tokensOut,
+			CostUSD:        *costUSD,
 		}); err != nil {
 			return emitError(jsonMode, stdout, stderr, fmt.Sprintf("record run in --db: %v", err))
 		}

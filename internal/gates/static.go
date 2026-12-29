@@ -58,6 +58,53 @@ func (g *StaticGate) Run(ctx context.Context, ec EvalContext) (Result, error) {
 		if isAdvisory {
 			outcome.Severity = contract.SeverityAdvisory
 		}
+
+		if cmdRule.OutputFormat == contract.StaticOutputSARIF {
+			if outcome.TimedOut {
+				res.Commands = append(res.Commands, outcome)
+				if finding != nil {
+					if isAdvisory {
+						finding.Severity = contract.SeverityAdvisory
+					}
+					res.Findings = append(res.Findings, *finding)
+					if !isAdvisory && !ec.KeepGoing {
+						break
+					}
+				}
+				continue
+			}
+
+			sarifFindings, sarifBlocking, totalResults, parseErr := parseSARIFOutput(outcome.Stdout, isAdvisory)
+			if parseErr != nil {
+				return res, fmt.Errorf("static command %q (output_format=sarif): %w", cmdRule.ID, parseErr)
+			}
+
+			if sarifBlocking > 0 {
+				outcome.Status = StatusFail
+			} else if outcome.ExitCode != 0 && totalResults == 0 {
+				outcome.Status = StatusFail
+				f := Finding{
+					RuleID:  cmdRule.ID,
+					Message: fmt.Sprintf("command %q exited with code %d with no SARIF results", cmdRule.ID, outcome.ExitCode),
+				}
+				if isAdvisory {
+					f.Severity = contract.SeverityAdvisory
+				} else {
+					sarifBlocking++
+				}
+				sarifFindings = append(sarifFindings, f)
+			} else {
+				outcome.Status = StatusPass
+			}
+
+			res.Commands = append(res.Commands, outcome)
+			res.Findings = append(res.Findings, sarifFindings...)
+			if sarifBlocking > 0 && !isAdvisory && !ec.KeepGoing {
+				break
+			}
+			continue
+		}
+
 		res.Commands = append(res.Commands, outcome)
 		if finding != nil {
 			if isAdvisory {

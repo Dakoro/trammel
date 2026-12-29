@@ -2,6 +2,7 @@ package promote
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dakoro/trammel/internal/attest"
 	"github.com/dakoro/trammel/internal/contract"
 	"github.com/dakoro/trammel/internal/gitwt"
 	"github.com/dakoro/trammel/internal/report"
@@ -67,8 +69,17 @@ type Options struct {
 	CommitMessage     string
 	Disclosure        string
 	TaskID            string
+	Model             string
+	Harness           string
+	HarnessVersion    string
+	TokensIn          int
+	TokensOut         int
+	CostUSD           float64
 	MaxHeldOutQueries int
 	AuditLog          string
+	SignKeyPath       string
+	ReceiptOutPath    string
+	TrammelVersion    string
 	DryRun            bool
 	Stdin             io.Reader
 
@@ -97,6 +108,7 @@ type Result struct {
 	DiffSHA256     string          `json:"diff_sha256,omitempty"`
 	RunID          string          `json:"run_id,omitempty"`
 	PromotionID    string          `json:"promotion_id,omitempty"`
+	ReceiptPath    string          `json:"receipt_path,omitempty"`
 	DryRun         bool            `json:"dry_run,omitempty"`
 	Reason         string          `json:"reason,omitempty"`
 	Error          string          `json:"error,omitempty"`
@@ -187,6 +199,22 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 	if opts.Mode == ModeFFMerge && opts.BranchRef == "" {
 		return makeError(res, "", "--mode ff-merge is only allowed with --branch")
 	}
+	if opts.TokensIn < 0 || opts.TokensOut < 0 || opts.CostUSD < 0 {
+		return makeError(res, "", "--tokens-in, --tokens-out, and --cost-usd cannot be negative")
+	}
+
+	wantReceipt := strings.TrimSpace(opts.SignKeyPath) != "" || strings.TrimSpace(opts.ReceiptOutPath) != ""
+	if wantReceipt {
+		if strings.TrimSpace(opts.SignKeyPath) == "" || strings.TrimSpace(opts.ReceiptOutPath) == "" {
+			return makeError(res, "", "--sign-key and --receipt-out must both be provided together")
+		}
+		if opts.DryRun {
+			return makeError(res, "", "--sign-key/--receipt-out cannot be used with --dry-run")
+		}
+		if opts.Mode != ModeCommit && opts.Mode != ModeFFMerge {
+			return makeError(res, "", fmt.Sprintf("--sign-key/--receipt-out requires --mode commit or ff-merge (got %q)", opts.Mode))
+		}
+	}
 
 	// 2. Precheck.
 	loadOpts := contract.LoadOptions{
@@ -198,6 +226,28 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 	}
 	res.ContractName = c.Name
 	res.ContractSHA256 = c.SHA256
+
+	var signPrivKey ed25519.PrivateKey
+	if wantReceipt {
+		canonSignKey, err := contract.CanonicalPath(opts.SignKeyPath)
+		if err != nil {
+			return makeError(res, "", fmt.Sprintf("resolve --sign-key: %v", err))
+		}
+		if contract.IsPathWithin(c.CanonicalRepo, canonSignKey) {
+			return makeError(res, "", fmt.Sprintf("security violation: --sign-key (%q) must reside outside repo (%q)", opts.SignKeyPath, c.CanonicalRepo))
+		}
+		canonReceipt, err := contract.CanonicalPath(opts.ReceiptOutPath)
+		if err != nil {
+			return makeError(res, "", fmt.Sprintf("resolve --receipt-out: %v", err))
+		}
+		if contract.IsPathWithin(c.CanonicalRepo, canonReceipt) {
+			return makeError(res, "", fmt.Sprintf("security violation: --receipt-out (%q) must reside outside repo (%q)", opts.ReceiptOutPath, c.CanonicalRepo))
+		}
+		signPrivKey, err = attest.LoadPrivateKey(opts.SignKeyPath)
+		if err != nil {
+			return makeError(res, "", err.Error())
+		}
+	}
 
 	if opts.AuditLog != "" {
 		canonAudit, err := contract.CanonicalPath(opts.AuditLog)
@@ -421,7 +471,13 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 
 	if st != nil {
 		freshRunID, err := st.RecordCommandRun("promote", fullVerdict, publicVerdict, store.Provenance{
-			TaskID: effectiveTaskID,
+			Model:          opts.Model,
+			Harness:        opts.Harness,
+			HarnessVersion: opts.HarnessVersion,
+			TaskID:         effectiveTaskID,
+			TokensIn:       opts.TokensIn,
+			TokensOut:      opts.TokensOut,
+			CostUSD:        opts.CostUSD,
 		})
 		if err != nil {
 			return makeError(res, "", fmt.Sprintf("record promote verify run in --db: %v", err))
@@ -700,6 +756,49 @@ func Execute(ctx context.Context, opts Options) (Result, int) {
 		}
 	}
 
+	if wantReceipt {
+		promotedAt := time.Now().UTC().Format(time.RFC3339)
+		canaryVerifiedAt := ""
+		if st != nil {
+			if ts, ok, bErr := st.GetBaselineVerifiedAt(c.SHA256, baseSHA); bErr == nil && ok {
+				canaryVerifiedAt = ts
+			}
+		}
+		trammelVer := strings.TrimSpace(opts.TrammelVersion)
+		if trammelVer == "" {
+			trammelVer = "dev"
+		}
+		stmt, err := attest.BuildPromoteStatement(attest.PromotePredicate{
+			TrammelVersion:   trammelVer,
+			PromotionID:      res.PromotionID,
+			PromotedAt:       promotedAt,
+			ContractName:     c.Name,
+			ContractSHA256:   c.SHA256,
+			BaseSHA:          baseSHA,
+			NewSHA:           res.NewSHA,
+			DiffSHA256:       diffSHA256,
+			Mode:             opts.Mode,
+			CanaryVerifiedAt: canaryVerifiedAt,
+			GatesSummary:     attest.BuildGatesSummary(&publicVerdict),
+		})
+		if err != nil {
+			return makeError(res, "", fmt.Sprintf("build in-toto statement: %v", err))
+		}
+		env, err := attest.SignStatement(stmt, signPrivKey)
+		if err != nil {
+			return makeError(res, "", fmt.Sprintf("sign DSSE receipt: %v", err))
+		}
+		if err := attest.WriteReceipt(opts.ReceiptOutPath, env); err != nil {
+			return makeError(res, "", fmt.Sprintf("write DSSE receipt: %v", err))
+		}
+		absReceipt, err := filepath.Abs(opts.ReceiptOutPath)
+		if err == nil {
+			res.ReceiptPath = absReceipt
+		} else {
+			res.ReceiptPath = opts.ReceiptOutPath
+		}
+	}
+
 	res.Status = StatusPromoted
 	return res, ExitPass
 }
@@ -784,6 +883,9 @@ func FormatHuman(res Result) string {
 	}
 	if res.PromotionID != "" {
 		fmt.Fprintf(&b, "Promo ID: %s\n", res.PromotionID)
+	}
+	if res.ReceiptPath != "" {
+		fmt.Fprintf(&b, "Receipt:  %s\n", res.ReceiptPath)
 	}
 	if res.Reason != "" {
 		fmt.Fprintf(&b, "Reason:   %s\n", res.Reason)

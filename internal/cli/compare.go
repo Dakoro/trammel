@@ -57,6 +57,12 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	auditLog := fs.String("audit-log", "", "host-side JSONL audit log path")
 	sandboxFlag := fs.String("sandbox", "", "sandbox runner override: local|docker|openshell")
 	jobs := fs.Int("jobs", defaultCanaryJobs(), "maximum number of concurrent candidate workers")
+	replicates := fs.Int("replicates", 1, "number of replicate evaluations per candidate (execute mode, >= 1)")
+	groupByCandidate := fs.Bool("group-by-candidate", false, "aggregate replicate statistics grouped by (label, model, harness)")
+	tokensIn := fs.Int("tokens-in", 0, "default provenance: input token count per run")
+	tokensOut := fs.Int("tokens-out", 0, "default provenance: output token count per run")
+	costUSD := fs.Float64("cost-usd", 0, "default provenance: estimated cost in USD per run")
+	harnessVersion := fs.String("harness-version", "", "default provenance: agent harness version")
 	format := fs.String("format", "human", "output format: human|json")
 
 	fromDB := fs.Bool("from-db", false, "rank previously recorded runs from --db without re-executing")
@@ -87,9 +93,18 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	if *dbPath == "" {
 		return emitError(jsonMode, stdout, stderr, "--db is required")
 	}
+	if *replicates < 1 {
+		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--replicates must be >= 1 (got %d)", *replicates))
+	}
+	if *tokensIn < 0 || *tokensOut < 0 || *costUSD < 0 {
+		return emitError(jsonMode, stdout, stderr, "--tokens-in, --tokens-out, and --cost-usd cannot be negative")
+	}
 
 	if *fromDB {
-		return runCompareFromDB(*dbPath, *contractPath, *repoOverride, *baseOverride, *contractSHA, *baseSHAFilter, *taskID, *format, jsonMode, len(candidates.specs), stdout, stderr)
+		if *replicates != 1 {
+			return emitError(jsonMode, stdout, stderr, "--replicates cannot be used together with --from-db")
+		}
+		return runCompareFromDB(*dbPath, *contractPath, *repoOverride, *baseOverride, *contractSHA, *baseSHAFilter, *taskID, *groupByCandidate, *format, jsonMode, len(candidates.specs), stdout, stderr)
 	}
 
 	// Execute mode validation.
@@ -177,6 +192,18 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		disclosure = contract.DisclosureSummary
 	}
 
+	type workItem struct {
+		candIdx int
+		repIdx  int
+	}
+	totalWork := len(candidates.specs) * *replicates
+	work := make([]workItem, 0, totalWork)
+	for i := range candidates.specs {
+		for r := 0; r < *replicates; r++ {
+			work = append(work, workItem{candIdx: i, repIdx: r})
+		}
+	}
+
 	effectiveJobs := *jobs
 	if len(c.Gates.Hermeticity.ForbidHostPaths) > 0 && effectiveJobs > 1 {
 		effectiveJobs = 1
@@ -189,8 +216,8 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	if (effectiveQueryLimit > 0 || disclosure == contract.DisclosureLadder || (strings.TrimSpace(*taskID) != "" && c.Gates.HeldOut.IsConfigured())) && effectiveJobs > 1 {
 		effectiveJobs = 1
 	}
-	if effectiveJobs > len(candidates.specs) {
-		effectiveJobs = len(candidates.specs)
+	if effectiveJobs > len(work) {
+		effectiveJobs = len(work)
 	}
 
 	type candOutcome struct {
@@ -198,10 +225,10 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		publicVerdict report.Verdict
 		execErr       error
 	}
-	outcomes := make([]candOutcome, len(candidates.specs))
+	outcomes := make([]candOutcome, len(work))
 
-	idxCh := make(chan int, len(candidates.specs))
-	for i := range candidates.specs {
+	idxCh := make(chan int, len(work))
+	for i := range work {
 		idxCh <- i
 	}
 	close(idxCh)
@@ -212,9 +239,10 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		go func() {
 			defer wg.Done()
 			for idx := range idxCh {
+				item := work[idx]
 				fullV, pubV, execErr := ExecuteVerifyWithPublic(ctx, VerifyOptions{
 					Contract:          c,
-					RawDiff:           rawDiffs[idx],
+					RawDiff:           rawDiffs[item.candIdx],
 					BaseSHA:           baseSHA,
 					Stage:             StageFinal,
 					Disclosure:        disclosure,
@@ -244,41 +272,68 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	}
 
 	// Persist every run and dead-end deterministically in declaration order.
-	entries := make([]compare.Entry, len(candidates.specs))
-	for i, cand := range candidates.specs {
+	entries := make([]compare.Entry, len(work))
+	for i, item := range work {
+		cand := candidates.specs[item.candIdx]
+		hVer := cand.HarnessVersion
+		if hVer == "" {
+			hVer = *harnessVersion
+		}
+		tIn := cand.TokensIn
+		if tIn == 0 {
+			tIn = *tokensIn
+		}
+		tOut := cand.TokensOut
+		if tOut == 0 {
+			tOut = *tokensOut
+		}
+		cost := cand.CostUSD
+		if cost == 0 {
+			cost = *costUSD
+		}
 		prov := store.Provenance{
-			Model:   cand.Model,
-			Harness: cand.Harness,
-			TaskID:  *taskID,
-			Label:   cand.Label,
+			Model:          cand.Model,
+			Harness:        cand.Harness,
+			HarnessVersion: hVer,
+			TaskID:         *taskID,
+			Label:          cand.Label,
+			TokensIn:       tIn,
+			TokensOut:      tOut,
+			CostUSD:        cost,
 		}
 		runID, err := st.RecordCommandRun("compare", outcomes[i].fullVerdict, outcomes[i].publicVerdict, prov)
 		if err != nil {
 			return emitError(jsonMode, stdout, stderr, fmt.Sprintf("record candidate %q in --db: %v", cand.Label, err))
 		}
 		if outcomes[i].fullVerdict.DiffSHA256 != "" {
-			if err := st.PutRunDiff(outcomes[i].fullVerdict.DiffSHA256, rawDiffs[i]); err != nil {
+			if err := st.PutRunDiff(outcomes[i].fullVerdict.DiffSHA256, rawDiffs[item.candIdx]); err != nil {
 				return emitError(jsonMode, stdout, stderr, fmt.Sprintf("record candidate %q diff in --db: %v", cand.Label, err))
 			}
 		}
 		entries[i] = compare.EntryFromPublicVerdict(runID, prov, outcomes[i].publicVerdict)
 	}
 
+	repReplicates := 0
+	if *replicates > 1 {
+		repReplicates = *replicates
+	}
 	rep := compare.BuildReport(compare.Report{
-		Mode:           compare.ModeExecute,
-		ContractName:   c.Name,
-		ContractSHA256: c.SHA256,
-		BaseRef:        c.BaseRef,
-		BaseSHA:        baseSHA,
-		TaskID:         *taskID,
-		Disclosure:     disclosure,
-		Entries:        entries,
+		Mode:               compare.ModeExecute,
+		ContractName:       c.Name,
+		ContractSHA256:     c.SHA256,
+		BaseRef:            c.BaseRef,
+		BaseSHA:            baseSHA,
+		TaskID:             *taskID,
+		Disclosure:         disclosure,
+		Replicates:         repReplicates,
+		GroupedByCandidate: *groupByCandidate || *replicates > 1,
+		Entries:            entries,
 	})
 
 	return emitCompareReport(rep, *format, stdout, stderr)
 }
 
-func runCompareFromDB(dbPath, contractPath, repoOverride, baseOverride, contractSHA, baseSHA, taskID, format string, jsonMode bool, candCount int, stdout, stderr io.Writer) int {
+func runCompareFromDB(dbPath, contractPath, repoOverride, baseOverride, contractSHA, baseSHA, taskID string, groupByCandidate bool, format string, jsonMode bool, candCount int, stdout, stderr io.Writer) int {
 	if candCount > 0 {
 		return emitError(jsonMode, stdout, stderr, "--candidate cannot be used together with --from-db")
 	}
@@ -340,13 +395,14 @@ func runCompareFromDB(dbPath, contractPath, repoOverride, baseOverride, contract
 	}
 
 	rep := compare.BuildReport(compare.Report{
-		Mode:           compare.ModeFromDB,
-		ContractName:   contractName,
-		ContractSHA256: contractSHA,
-		BaseRef:        baseRef,
-		BaseSHA:        resolvedBaseSHA,
-		TaskID:         taskID,
-		Entries:        entries,
+		Mode:               compare.ModeFromDB,
+		ContractName:       contractName,
+		ContractSHA256:     contractSHA,
+		BaseRef:            baseRef,
+		BaseSHA:            resolvedBaseSHA,
+		TaskID:             taskID,
+		GroupedByCandidate: groupByCandidate,
+		Entries:            entries,
 	})
 
 	return emitCompareReport(rep, format, stdout, stderr)

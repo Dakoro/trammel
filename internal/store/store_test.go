@@ -25,8 +25,8 @@ func TestOpenWALMigrationsAndPermissions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SchemaVersion: %v", err)
 	}
-	if ver != 4 {
-		t.Fatalf("expected schema version 4, got %d", ver)
+	if ver != 5 {
+		t.Fatalf("expected schema version 5, got %d", ver)
 	}
 
 	var syncMode int
@@ -320,8 +320,8 @@ func TestMigrateV1ToV2PreservesDataAndAddsTables(t *testing.T) {
 	defer st.Close()
 
 	ver, err := st.SchemaVersion()
-	if err != nil || ver != 4 {
-		t.Fatalf("expected upgraded schema version 4, got ver=%d err=%v", ver, err)
+	if err != nil || ver != 5 {
+		t.Fatalf("expected upgraded schema version 5, got ver=%d err=%v", ver, err)
 	}
 	rec, found, err := st.GetRun("legacy-run-1")
 	if err != nil || !found || rec.ContractSHA256 != "csha-v1" {
@@ -518,8 +518,8 @@ func TestMigrationV2ToV3PreservesDataAndAddsNewTables(t *testing.T) {
 	defer st.Close()
 
 	ver, err := st.SchemaVersion()
-	if err != nil || ver != 4 {
-		t.Fatalf("expected schema version 4, got ver=%d err=%v", ver, err)
+	if err != nil || ver != 5 {
+		t.Fatalf("expected schema version 5, got ver=%d err=%v", ver, err)
 	}
 
 	var syncMode int

@@ -400,6 +400,10 @@ func validateStaticCommands(rules []StaticCommand, seen map[string]struct{}) err
 			return fmt.Errorf("gates.static.commands[%q]: severity must be %q or %q (got %q)",
 				r.ID, SeverityBlocking, SeverityAdvisory, r.Severity)
 		}
+		if !ValidStaticOutputFormat(r.OutputFormat) {
+			return fmt.Errorf("gates.static.commands[%q]: output_format must be %q or %q (got %q)",
+				r.ID, StaticOutputText, StaticOutputSARIF, r.OutputFormat)
+		}
 	}
 	return nil
 }
