@@ -95,6 +95,30 @@ run_cmd() {
   "$@"
 }
 
+run_as_trammel() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run] (cd /var/lib/trammel && sudo -H -u trammel %s)\n' "$(format_cmd "$@")"
+    return 0
+  fi
+  (cd /var/lib/trammel && sudo -H -u trammel "$@")
+}
+
+run_as_agent() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run] (cd /tmp && sudo -H -u %q %s)\n' "$AGENT_USER" "$(format_cmd "$@")"
+    return 0
+  fi
+  (cd /tmp && sudo -H -u "$AGENT_USER" "$@")
+}
+
+run_as_agent_client() {
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    printf '[dry-run] (cd /tmp && sudo -H -u %q -g trammel-client %s)\n' "$AGENT_USER" "$(format_cmd "$@")"
+    return 0
+  fi
+  (cd /tmp && sudo -H -u "$AGENT_USER" -g trammel-client "$@")
+}
+
 write_file_strict() {
   local dest="$1"
   local owner="$2"
@@ -448,7 +472,7 @@ main() {
     if [[ -f "$PRIV_KEY" ]]; then
       log "Existing private key '${PRIV_KEY}' detected (preserving)"
     else
-      run_cmd sudo -H -u "$TRAMMEL_USER" "$BIN_DEST" keygen --out-private "$PRIV_KEY" --out-public "$PUB_KEY_VAR"
+      run_as_trammel "$BIN_DEST" keygen --out-private "$PRIV_KEY" --out-public "$PUB_KEY_VAR"
     fi
   else
     log "Existing private key '${PRIV_KEY}' detected (preserving; never overwritten)"
@@ -534,18 +558,18 @@ main() {
   # 5. Git safe.directory, identity, and minimal POSIX ACLs for trammel
   log "Step 5/7: Configuring Git identity/safe.directory and minimal POSIX ACLs on ${repo_path}"
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    run_cmd sudo -H -u "$TRAMMEL_USER" git config --global --add safe.directory "$repo_path"
-    run_cmd sudo -H -u "$TRAMMEL_USER" git config --global user.name "trammel-authority"
-    run_cmd sudo -H -u "$TRAMMEL_USER" git config --global user.email "trammel@localhost"
+    run_as_trammel git config --global --add safe.directory "$repo_path"
+    run_as_trammel git config --global user.name "trammel-authority"
+    run_as_trammel git config --global user.email "trammel@localhost"
   else
-    if ! sudo -H -u "$TRAMMEL_USER" git config --global --get-all safe.directory 2>/dev/null | grep -Fxq "$repo_path"; then
-      run_cmd sudo -H -u "$TRAMMEL_USER" git config --global --add safe.directory "$repo_path"
+    if ! run_as_trammel git config --global --get-all safe.directory 2>/dev/null | grep -Fxq "$repo_path"; then
+      run_as_trammel git config --global --add safe.directory "$repo_path"
     fi
-    if [[ -z "$(sudo -H -u "$TRAMMEL_USER" git config --global --get user.name 2>/dev/null || true)" ]]; then
-      run_cmd sudo -H -u "$TRAMMEL_USER" git config --global user.name "trammel-authority"
+    if [[ -z "$(run_as_trammel git config --global --get user.name 2>/dev/null || true)" ]]; then
+      run_as_trammel git config --global user.name "trammel-authority"
     fi
-    if [[ -z "$(sudo -H -u "$TRAMMEL_USER" git config --global --get user.email 2>/dev/null || true)" ]]; then
-      run_cmd sudo -H -u "$TRAMMEL_USER" git config --global user.email "trammel@localhost"
+    if [[ -z "$(run_as_trammel git config --global --get user.email 2>/dev/null || true)" ]]; then
+      run_as_trammel git config --global user.email "trammel@localhost"
     fi
   fi
 
@@ -585,7 +609,7 @@ main() {
   # 7. Canary bootstrap, service activation, and post-start isolation self-checks
   log "Step 7/7: Canary bootstrap, systemd start, and isolation self-verification"
   if [[ "$SKIP_CANARY" -eq 0 ]]; then
-    if ! run_cmd sudo -H -u "$TRAMMEL_USER" env "PATH=${service_path}" "$BIN_DEST" canary \
+    if ! run_as_trammel env "PATH=${service_path}" "$BIN_DEST" canary \
       --contract "$dest_contract" \
       --db "$DB_PATH" \
       --jobs 4; then
@@ -618,7 +642,7 @@ main() {
   fi
 
   # 7a. Operator doctor check
-  run_cmd sudo -H -u "$TRAMMEL_USER" "$BIN_DEST" doctor --contract "$dest_contract" --db "$DB_PATH"
+  run_as_trammel "$BIN_DEST" doctor --contract "$dest_contract" --db "$DB_PATH"
 
   # 7b. Negative isolation proof: AGENT_USER must be denied access to held-out / project etc
   local neg_path="$dest_heldout"
@@ -626,21 +650,22 @@ main() {
     neg_path="$project_etc"
   fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    printf '[dry-run] verify permission denied: sudo -H -u %q ls %q (must fail)\n' "$AGENT_USER" "$neg_path"
+    run_as_agent ls "$neg_path"
+    printf '[dry-run] ^ verify permission denied (must fail)\n'
   else
-    if sudo -H -u "$AGENT_USER" ls "$neg_path" >/dev/null 2>&1; then
+    if run_as_agent ls "$neg_path" >/dev/null 2>&1; then
       die "ISOLATION FAILURE: agent user '${AGENT_USER}' was able to list '${neg_path}'"
     fi
     log "Negative isolation check PASS: '${AGENT_USER}' denied access to '${neg_path}'"
   fi
 
   # 7c. Positive isolation proof: AGENT_USER via trammel-client group gets authority_socket=PASS
-  local agent_doctor_cmd="${BIN_DEST} doctor --authority-socket ${sock_path} --format json"
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    printf '[dry-run] sudo -H -u %q sg %q -c %q (assert authority_socket == PASS)\n' "$AGENT_USER" "$CLIENT_GROUP" "$agent_doctor_cmd"
+    run_as_agent_client "$BIN_DEST" doctor --authority-socket "$sock_path" --format json
+    printf '[dry-run] ^ assert authority_socket == PASS\n'
   else
     local doc_json
-    doc_json="$(sudo -H -u "$AGENT_USER" sg "$CLIENT_GROUP" -c "$agent_doctor_cmd")"
+    doc_json="$(run_as_agent_client "$BIN_DEST" doctor --authority-socket "$sock_path" --format json)"
     python3 - "$doc_json" <<'PY'
 import json
 import sys

@@ -66,7 +66,7 @@ else
   printf '[SKIP] shellcheck not installed\n'
 fi
 
-printf '\n=== 3. Static security invariants (no eval, strict mode) ===\n'
+printf '\n=== 3. Static security invariants (no eval, strict mode, isolated sudo, no sg) ===\n'
 for s in "$INIT_SCRIPT" "$EXIT_SCRIPT"; do
   name="$(basename "$s")"
   if grep -Eq '(^|[[:space:];|&])eval[[:space:]]' "$s"; then
@@ -79,7 +79,33 @@ for s in "$INIT_SCRIPT" "$EXIT_SCRIPT"; do
   else
     fail "${name} missing strict mode or umask 0077"
   fi
+  if grep -Eq '(^|[[:space:];|&"'\''])sg[[:space:]]' "$s"; then
+    fail "${name} invokes forbidden 'sg ' command"
+  else
+    pass "${name} has zero 'sg ' invocations"
+  fi
 done
+
+if grep -Eq 'sudo[[:space:]].*-u' "$EXIT_SCRIPT"; then
+  fail "exit-service.sh contains unisolated sudo -u invocation"
+else
+  pass "exit-service.sh contains zero sudo -u invocations"
+fi
+
+INIT_TEXT="$(cat "$INIT_SCRIPT")"
+assert_contains "$INIT_TEXT" 'run_as_trammel()' "init-service.sh defines run_as_trammel helper"
+assert_contains "$INIT_TEXT" '(cd /var/lib/trammel && sudo -H -u trammel "$@")' "run_as_trammel isolates cwd to /var/lib/trammel with sudo -H -u trammel"
+assert_contains "$INIT_TEXT" 'run_as_agent()' "init-service.sh defines run_as_agent helper"
+assert_contains "$INIT_TEXT" '(cd /tmp && sudo -H -u "$AGENT_USER" "$@")' "run_as_agent isolates cwd to /tmp with sudo -H -u"
+assert_contains "$INIT_TEXT" 'run_as_agent_client()' "init-service.sh defines run_as_agent_client helper"
+assert_contains "$INIT_TEXT" '(cd /tmp && sudo -H -u "$AGENT_USER" -g trammel-client "$@")' "run_as_agent_client isolates cwd to /tmp with sudo -H -u -g trammel-client"
+
+UNISOLATED_SUDO="$(grep -n 'sudo -H -u' "$INIT_SCRIPT" | grep -v '(cd /var/lib/trammel && sudo -H -u trammel' | grep -v '(cd /tmp && sudo -H -u ' || true)"
+if [[ -z "$UNISOLATED_SUDO" ]]; then
+  pass "init-service.sh has zero unisolated sudo -H -u calls outside helpers"
+else
+  fail "init-service.sh has unisolated sudo -H -u calls: ${UNISOLATED_SUDO}"
+fi
 
 printf '\n=== 4. Fail-closed validation of invalid project names & flags ===\n'
 for bad in "../evil" "a/b" "foo bar" "" "a..b" "-leadingdash"; do
@@ -133,6 +159,7 @@ INIT_OUT="$("$INIT_SCRIPT" \
   --project "sample-proj" \
   --contract "$FAKE_CONTRACT" \
   --bin "$FAKE_BIN" \
+  --upgrade-bin \
   --sandbox local \
   --allow-promote \
   --extra-path "/opt/rust/bin" \
@@ -140,10 +167,10 @@ INIT_OUT="$("$INIT_SCRIPT" \
 
 assert_contains "$INIT_OUT" "Step 2/7:" "init dry-run reaches Step 2 (user/group/binary)"
 assert_contains "$INIT_OUT" "install -o root -g root -m 0755" "init dry-run plans binary install"
-assert_contains "$INIT_OUT" "keygen --out-private /var/lib/trammel/authority.pem --out-public /var/lib/trammel/authority.pub.pem" "init dry-run plans Ed25519 keygen"
+assert_contains "$INIT_OUT" "(cd /var/lib/trammel && sudo -H -u trammel /usr/local/bin/trammel keygen --out-private /var/lib/trammel/authority.pem --out-public /var/lib/trammel/authority.pub.pem)" "init dry-run plans isolated Ed25519 keygen"
 assert_contains "$INIT_OUT" "install -o root -g root -m 0644 /var/lib/trammel/authority.pub.pem /usr/local/share/trammel/authority.pub.pem" "init dry-run plans public key export"
 assert_contains "$INIT_OUT" "rewrite [gates.held_out].host_dir = /etc/trammel/sample-proj/held-out in /etc/trammel/sample-proj/trammel.toml" "init dry-run plans host_dir rewrite"
-assert_contains "$INIT_OUT" "safe.directory" "init dry-run plans git safe.directory"
+assert_contains "$INIT_OUT" "(cd /var/lib/trammel && sudo -H -u trammel git config --global --add safe.directory" "init dry-run plans isolated git safe.directory"
 assert_contains "$INIT_OUT" "setfacl -R -m u:trammel:rwX" "init dry-run plans repo ACL with --allow-promote"
 assert_contains "$INIT_OUT" "setfacl -R -d -m u:trammel:rwX" "init dry-run plans default ACL on .git"
 assert_contains "$INIT_OUT" "write /etc/trammel/sample-proj/service.env (owner=trammel:trammel mode=0600)" "init dry-run plans service.env"
@@ -151,10 +178,20 @@ assert_contains "$INIT_OUT" "EXTRA_ARGS=--allow-promote" "init dry-run includes 
 assert_contains "$INIT_OUT" "PATH=/opt/rust/bin:" "init dry-run includes --extra-path in service.env"
 assert_contains "$INIT_OUT" "write /etc/systemd/system/trammel-authority@sample-proj.service.d/override.conf" "init dry-run plans override.conf drop-in"
 assert_contains "$INIT_OUT" "ReadWritePaths=${FAKE_REPO}" "init dry-run injects ReadWritePaths=<repo>"
-assert_contains "$INIT_OUT" "canary --contract /etc/trammel/sample-proj/trammel.toml --db /var/lib/trammel/trammel.db --jobs 4" "init dry-run plans canary bootstrap"
+assert_contains "$INIT_OUT" "(cd /var/lib/trammel && sudo -H -u trammel env PATH=/opt/rust/bin:" "init dry-run plans isolated canary bootstrap"
+assert_contains "$INIT_OUT" "canary --contract /etc/trammel/sample-proj/trammel.toml --db /var/lib/trammel/trammel.db --jobs 4)" "init dry-run passes canary args"
 assert_contains "$INIT_OUT" "systemctl enable --now trammel-authority@sample-proj.service" "init dry-run plans systemctl enable --now"
-assert_contains "$INIT_OUT" "verify permission denied:" "init dry-run plans negative isolation proof"
-assert_contains "$INIT_OUT" "assert authority_socket == PASS" "init dry-run plans positive isolation proof"
+assert_contains "$INIT_OUT" "(cd /var/lib/trammel && sudo -H -u trammel /usr/local/bin/trammel doctor --contract /etc/trammel/sample-proj/trammel.toml --db /var/lib/trammel/trammel.db)" "init dry-run plans isolated operator doctor"
+assert_contains "$INIT_OUT" "ls /etc/trammel/sample-proj/held-out)" "init dry-run plans isolated negative isolation proof"
+assert_contains "$INIT_OUT" "(cd /tmp && sudo -H -u " "init dry-run isolates agent cwd to /tmp"
+assert_contains "$INIT_OUT" "-g trammel-client /usr/local/bin/trammel doctor --authority-socket /run/trammel/sample-proj.sock --format json)" "init dry-run plans isolated positive isolation proof with -g trammel-client"
+assert_contains "$INIT_OUT" "assert authority_socket == PASS" "init dry-run checks authority_socket == PASS"
+
+if grep -Eq '(^|[[:space:];|&])sg[[:space:]]' <<< "$INIT_OUT"; then
+  fail "init dry-run output unexpectedly references 'sg '"
+else
+  pass "init dry-run output contains zero references to 'sg '"
+fi
 
 if [[ ! -e "/etc/trammel/sample-proj" && ! -e "/etc/systemd/system/trammel-authority@sample-proj.service.d" ]]; then
   pass "init dry-run left system paths untouched"
