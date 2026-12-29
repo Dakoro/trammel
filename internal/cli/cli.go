@@ -76,7 +76,7 @@ const (
 	ExitFail  = 1
 	ExitError = 2
 
-	Version = "1.0.0"
+	Version = "1.0.1"
 )
 
 // Run executes the trammel CLI with explicit streams and returns the process exit code.
@@ -147,7 +147,7 @@ Usage:
   trammel escalate (--contract <path> --out <host-escalations.jsonl> | --authority-socket <path.sock>) --reason <spec_conflict|insufficient_spec|env_defect> --evidence-file <path> [--repo <dir>] [--base <ref>] [--task-id <id>] [--model <m>] [--harness <h>] [--format human|json]
   trammel doctor [--contract <path>] [--db <host-sqlite>] [--repo <dir>] [--authority-socket <path.sock>] [--reconcile] [--format human|json]
   trammel authority serve --socket <path.sock> --contract <path> [--repo <dir>] [--base <ref>] [--db <host-sqlite>] [--audit-log <host-jsonl>] [--escalations-out <host-jsonl>] [--sign-key <host.pem>] [--allow-promote] [--allowed-uid <uids>] [--socket-mode 0660] [--max-diff-bytes 10485760] [--sandbox local|docker|podman|apple-container|openshell]
-  trammel mcp serve --readonly --contract <path> [--db <host-sqlite>] [--repo <dir>] [--mcp-audit-log <host-jsonl>] [--transport stdio]
+  trammel mcp serve --readonly (--contract <path> [--db <host-sqlite>] [--repo <dir>] | --authority-socket <path.sock>) [--mcp-audit-log <host-jsonl>] [--transport stdio]
   trammel blind-diff --repo <dir> --base <ref> --out <dir> --manifest <host-manifest.json> [--seed N] <cond:rep:ref_or_diff> ...
   trammel score --spec <prereg.json> --manifest <host-manifest.json> --results <graded.json> [--format human|json]
 

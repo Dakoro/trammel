@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/dakoro/trammel/internal/attest"
+	"github.com/dakoro/trammel/internal/compare"
 	"github.com/dakoro/trammel/internal/contract"
 	"github.com/dakoro/trammel/internal/escalate"
 	"github.com/dakoro/trammel/internal/gitwt"
@@ -394,6 +395,8 @@ func (s *Server) dispatch(ctx context.Context, req Request) Response {
 		return s.handleDeadEndsCheck(ctx, req.Params)
 	case OpDeadEndsExport:
 		return s.handleDeadEndsExport(req.Params)
+	case OpCompareSummary:
+		return s.handleCompareSummary(req.Params)
 	case OpEscalate:
 		return s.handleEscalate(ctx, req.Params)
 	case OpPromote:
@@ -598,6 +601,9 @@ func (s *Server) handleDeadEndsExport(raw json.RawMessage) Response {
 	if format != "markdown" && format != "json" {
 		return makeErrResp("", fmt.Sprintf("export format must be markdown or json (got %q)", format))
 	}
+	if p.Limit < 0 {
+		return makeErrResp("", fmt.Sprintf("export limit cannot be negative (got %d)", p.Limit))
+	}
 	sinceCutoff, err := store.ParseSinceFilter(p.Since, time.Now())
 	if err != nil {
 		return makeErrResp("", err.Error())
@@ -607,6 +613,7 @@ func (s *Server) handleDeadEndsExport(raw json.RawMessage) Response {
 		BaseSHA:     p.BaseSHA,
 		Since:       sinceCutoff,
 		TaskID:      p.TaskID,
+		Limit:       p.Limit,
 	})
 	if err != nil {
 		return makeErrResp("", err.Error())
@@ -623,6 +630,64 @@ func (s *Server) handleDeadEndsExport(raw json.RawMessage) Response {
 		payload.Markdown = store.FormatDeadEndsExportMarkdown(exported)
 	}
 	return makeOKResp(ExitPass, payload)
+}
+
+func (s *Server) handleCompareSummary(raw json.RawMessage) Response {
+	if s.store == nil {
+		return makeErrResp(ReasonDBNotConfigured, "authority daemon was started without --db")
+	}
+	var p CompareSummaryParams
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return makeErrResp("", fmt.Sprintf("invalid compare_summary params: %v", err))
+		}
+	}
+
+	contractSHA := strings.TrimSpace(p.ContractSHA)
+	contractName := ""
+	baseRef := ""
+	if contractSHA == "" || contractSHA == s.contract.SHA256 {
+		contractSHA = s.contract.SHA256
+		contractName = s.contract.Name
+		baseRef = s.contract.BaseRef
+	}
+
+	runs, err := s.store.ListRuns(store.RunFilter{
+		ContractSHA: contractSHA,
+		BaseSHA:     p.BaseSHA,
+		TaskID:      p.TaskID,
+	})
+	if err != nil {
+		return makeErrResp("", err.Error())
+	}
+
+	entries := make([]compare.Entry, len(runs))
+	resolvedBaseSHA := p.BaseSHA
+	for i, rec := range runs {
+		if contractName == "" {
+			contractName = rec.ContractName
+		}
+		if baseRef == "" {
+			baseRef = rec.BaseRef
+		}
+		if resolvedBaseSHA == "" {
+			resolvedBaseSHA = rec.BaseSHA
+		}
+		// Strictly uses redacted_verdict_json (never verdict_json).
+		entries[i] = compare.EntryFromRunRecord(rec)
+	}
+
+	rep := compare.BuildReport(compare.Report{
+		Mode:               compare.ModeFromDB,
+		ContractName:       contractName,
+		ContractSHA256:     contractSHA,
+		BaseRef:            baseRef,
+		BaseSHA:            resolvedBaseSHA,
+		TaskID:             p.TaskID,
+		GroupedByCandidate: p.GroupByCandidate,
+		Entries:            entries,
+	})
+	return makeOKResp(ExitPass, rep)
 }
 
 func (s *Server) handleEscalate(ctx context.Context, raw json.RawMessage) Response {

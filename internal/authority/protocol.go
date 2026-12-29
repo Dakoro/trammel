@@ -14,6 +14,7 @@ const (
 	OpDeadEndsList   = "dead_ends_list"
 	OpDeadEndsCheck  = "dead_ends_check"
 	OpDeadEndsExport = "dead_ends_export"
+	OpCompareSummary = "compare_summary"
 	OpEscalate       = "escalate"
 	OpPromote        = "promote"
 
@@ -21,6 +22,7 @@ const (
 	ReasonPromoteDisabled         = "authority.promote_disabled"
 	ReasonEscalateDisabled        = "authority.escalate_disabled"
 	ReasonDBDisabled              = "authority.db_disabled"
+	ReasonDBNotConfigured         = "authority.db_not_configured"
 	ReasonUnauthorizedUID         = "authority.unauthorized_uid"
 
 	DefaultSocketMode   = 0o660
@@ -106,7 +108,16 @@ type DeadEndsExportParams struct {
 	BaseSHA     string `json:"base_sha,omitempty"`
 	Since       string `json:"since,omitempty"`
 	TaskID      string `json:"task_id,omitempty"`
+	Limit       int    `json:"limit,omitempty"`
 	Format      string `json:"format,omitempty"` // "markdown" | "json"
+}
+
+// CompareSummaryParams carries client filter parameters for OpCompareSummary.
+type CompareSummaryParams struct {
+	ContractSHA      string `json:"contract_sha,omitempty"`
+	BaseSHA          string `json:"base_sha,omitempty"`
+	TaskID           string `json:"task_id,omitempty"`
+	GroupByCandidate bool   `json:"group_by_candidate,omitempty"`
 }
 
 // DeadEndsExportPayload carries either formatted markdown or strictly typed ExportedDeadEnd rows.

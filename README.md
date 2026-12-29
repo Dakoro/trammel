@@ -47,7 +47,7 @@ make demo
 | `trammel escalate (--contract <path> --out <host-escalations.jsonl> \| --authority-socket <path.sock>) --reason <spec_conflict\|insufficient_spec\|env_defect> --evidence-file <path> [--repo <dir>] [--base <ref>] [--task-id <id>] [--model <m>] [--harness <h>] [--format human\|json]` | Record a structured, bounded (`<= 64 KiB` excerpt + full SHA-256) out-of-verdicts escalation to an isolated host JSONL file under `Flock` without touching `trammel.db` |
 | `trammel authority serve --socket <path.sock> --contract <path> [--db <host-sqlite>] [--audit-log <host-jsonl>] [--escalations-out <host-jsonl>] [--sign-key <host.pem>] [--allow-promote] [--allowed-uid <uids>] [--socket-mode 0660] [--max-diff-bytes 10485760] [--sandbox ...]` | Run a local Unix-socket judge daemon under a dedicated OS UID with kernel `SO_PEERCRED`/`LOCAL_PEERCRED` caller authentication (forbids `disclosure=full`, disables `promote` by default) |
 | `trammel doctor [--contract <path>] [--db <host-sqlite>] [--repo <dir>] [--authority-socket <path.sock>] [--reconcile] [--format human\|json]` | Audit host/repo separation, permissions, UID isolation, Linux `ptrace_scope`, sandbox runners (`docker`, `podman`, `apple-container`, `openshell`), SQLite integrity, authority socket, and orphaned `IN_FLIGHT` promotions |
-| `trammel mcp serve --readonly --contract <path> [--db <host-sqlite>] [--repo <dir>] [--mcp-audit-log <host-jsonl>] [--transport stdio]` | Serve a strictly read-only MCP server over `stdio` with deterministic alphabetical `tools/list` / `resources/list` and optional `Flock`-protected JSONL invocation audit logging (`args_sha256` only) |
+| `trammel mcp serve --readonly (--contract <path> [--db <host-sqlite>] [--repo <dir>] \| --authority-socket <path.sock>) [--mcp-audit-log <host-jsonl>] [--transport stdio]` | Serve a strictly read-only MCP server over `stdio` (either reading a local contract/read-only DB directly, or delegating exclusively to `trammel authority serve` over `--authority-socket` with zero filesystem access to `/etc/trammel/` or `trammel.db`), with deterministic alphabetical `tools/list` / `resources/list` and optional `Flock`-protected JSONL invocation audit logging (`args_sha256` only) |
 | `trammel blind-diff --repo <dir> --base <ref> --out <dir> --manifest <host-manifest.json> [--seed N] [--format human\|json] <condition:replicate:ref_or_diff> ...` | Extract, strip identifying headers, shuffle, and write anonymized `cand-XX.diff` files while keeping the secret mapping strictly outside `--repo` and `--out` |
 | `trammel score --spec <prereg.json> --manifest <host-manifest.json> --results <graded.json> [--format human\|json]` | Deterministically score blind-graded ablation replicates, disqualify leaked entries, prune broader conditions lacking median gain or regressing probes, and emit `PROMOTE`, `HOLD`, or `REJECT` |
 
@@ -103,8 +103,10 @@ make demo
 
 - `--readonly` is **mandatory** (`exit_code = 2` if omitted).
 - `--transport` only accepts `stdio`.
-- Optional `--mcp-audit-log <host-jsonl>` (must reside outside `repo`) appends one `Flock`-synchronized JSONL audit record (`0600`) per tool call and resource read with `args_sha256` (never raw diffs or cleartext arguments), `duration_ms`, `status`, and `result_bytes`.
-- When `--db` is supplied, `trammel` validates host/repo separation and opens SQLite with `?mode=ro` + `PRAGMA query_only = ON;` (never creates a missing DB file, never runs migrations or writes).
+- Exactly one source mode is required (`exit_code = 2` otherwise):
+  - **Direct mode:** `--contract <path>` (plus optional `--db <host-sqlite>` opened with `?mode=ro` + `PRAGMA query_only = ON;` and optional `--repo <dir>`).
+  - **Authority-socket mode (`v1.0.1`):** `--authority-socket <path.sock>` (mutually exclusive with `--contract`, `--db`, and `--repo`). Runs a startup `inspect` preflight over the Unix socket (`SO_PEERCRED`/`LOCAL_PEERCRED`), never opens any local contract or SQLite file, and routes all 5 tools and 2 resources live through `trammel authority serve`.
+- Optional `--mcp-audit-log <host-jsonl>` (must reside outside `repo`, verified against the contract's repo or the authority's `inspect.repo`, including dangling symlinks) appends one `Flock`-synchronized JSONL audit record (`0600`) per tool call and resource read with `contract_sha256`, `args_sha256` (never raw diffs or cleartext arguments), `duration_ms`, `status`, and `result_bytes`.
 - No tool or resource can access `gates.held_out.host_dir`, held-out commands, or raw `runs.verdict_json`.
 - All MCP `dead-ends` tools and resources (`trammel_dead_ends_list`, `trammel_dead_ends_check`, `trammel_dead_ends_export`, `trammel://dead-ends/latest`) expose strictly typed, bounded records only (never free-text `summary` or `counterexample`, blocking MCP06/ASI06 prompt injection).
 
@@ -124,6 +126,27 @@ make demo
 - `trammel://dead-ends/latest` (`text/markdown`) — markdown brief of the latest 20 dead-ends for the active contract.
 
 ### Example Client Configuration (`stdio`)
+
+**Dedicated-UID authority daemon mode (recommended — zero agent access to `/etc/trammel/` or `trammel.db`):**
+
+```json
+{
+  "mcpServers": {
+    "trammel": {
+      "command": "/usr/local/bin/trammel",
+      "args": [
+        "mcp", "serve",
+        "--readonly",
+        "--authority-socket", "/run/trammel/my-project.sock",
+        "--mcp-audit-log", "/home/aidev/.local/state/trammel/mcp-audit.jsonl",
+        "--transport", "stdio"
+      ]
+    }
+  }
+}
+```
+
+**Direct local read-only mode:**
 
 ```json
 {

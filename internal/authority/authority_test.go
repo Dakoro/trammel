@@ -5,6 +5,8 @@ package authority
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,7 +14,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dakoro/trammel/internal/compare"
 	"github.com/dakoro/trammel/internal/contract"
+	"github.com/dakoro/trammel/internal/gates"
 	"github.com/dakoro/trammel/internal/report"
 	"github.com/dakoro/trammel/internal/runner"
 	"github.com/dakoro/trammel/internal/store"
@@ -186,5 +190,238 @@ base_ref = "main"
 	respPromo, err := Call(ctx, sockOK, OpPromote, PromoteParams{Diff: ""})
 	if err != nil || respPromo.ExitCode != ExitError || respPromo.Reason != ReasonPromoteDisabled {
 		t.Fatalf("expected promote disabled by default, got err=%v resp=%+v", err, respPromo)
+	}
+
+	// CompareSummary without --db must return ReasonDBNotConfigured cleanly.
+	clientOK, err := NewClient(sockOK)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	_, err = clientOK.CompareSummary(ctx, CompareSummaryParams{})
+	var authErr *Error
+	if !errors.As(err, &authErr) || authErr.Reason != ReasonDBNotConfigured {
+		t.Fatalf("expected %s error when --db is not configured, got %v", ReasonDBNotConfigured, err)
+	}
+}
+
+func TestAuthorityCompareSummaryParityAndNoLeak(t *testing.T) {
+	const (
+		secretHeldOutStdout = "AUTH_CMP_SECRET_STDOUT_TOKEN_98765"
+		secretHeldOutStderr = "AUTH_CMP_SECRET_STDERR_TOKEN_54321"
+		secretHeldOutRule   = "secret-held-out-rule-real"
+	)
+
+	ctx := context.Background()
+	repoDir := initAuthorityTestRepo(t)
+	hostDir := t.TempDir()
+	heldOutDir := filepath.Join(hostDir, "secret_ho_dir")
+	if err := os.MkdirAll(heldOutDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	contractPath := filepath.Join(hostDir, "trammel.toml")
+	if err := os.WriteFile(contractPath, []byte(`
+schema_version = 1
+name = "auth-cmp-unit"
+repo = "`+filepath.ToSlash(repoDir)+`"
+base_ref = "main"
+
+[gates.held_out]
+host_dir = "`+filepath.ToSlash(heldOutDir)+`"
+mount_to = ".ho"
+disclosure = "summary"
+redact_rule_ids = true
+
+[[gates.held_out.commands]]
+id = "`+secretHeldOutRule+`"
+cmd = ["true"]
+timeout = "10s"
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	c, err := contract.Load(contractPath, contract.LoadOptions{})
+	if err != nil {
+		t.Fatalf("contract.Load: %v", err)
+	}
+
+	dbPath := filepath.Join(hostDir, "authority.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+
+	baseSHA := "1111111111111111111111111111111111111111"
+	nowTS := time.Now().UTC().Format(time.RFC3339)
+
+	// Seed 2 PASS replicates for cand-a and 1 held_out FAIL for cand-b (with secrets in full verdict_json).
+	passVerdict1 := report.Verdict{
+		SchemaVersion:  1,
+		Status:         report.VerdictPass,
+		Stage:          "final",
+		ContractName:   c.Name,
+		ContractSHA256: c.SHA256,
+		BaseRef:        c.BaseRef,
+		BaseSHA:        baseSHA,
+		DiffSHA256:     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+		Disclosure:     contract.DisclosureSummary,
+		DurationMS:     120,
+		DiffStats:      report.DiffStats{FilesChanged: 1, LinesAdded: 4, LinesDeleted: 1, NetLOC: 3},
+		Timestamp:      nowTS,
+	}
+	passVerdict2 := passVerdict1
+	passVerdict2.DurationMS = 180
+	passVerdict2.DiffStats.NetLOC = 5
+
+	failFull := report.Verdict{
+		SchemaVersion:  1,
+		Status:         report.VerdictFail,
+		Stage:          "final",
+		ContractName:   c.Name,
+		ContractSHA256: c.SHA256,
+		BaseRef:        c.BaseRef,
+		BaseSHA:        baseSHA,
+		DiffSHA256:     "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+		Disclosure:     contract.DisclosureSummary,
+		DurationMS:     90,
+		DiffStats:      report.DiffStats{FilesChanged: 1, LinesAdded: 2, LinesDeleted: 0, NetLOC: 2},
+		Timestamp:      nowTS,
+		Gates: []gates.Result{
+			{
+				Name:    contract.GateHeldOut,
+				Status:  gates.StatusFail,
+				Summary: "raw failure: " + secretHeldOutStdout,
+				Findings: []gates.Finding{
+					{RuleID: secretHeldOutRule, Message: secretHeldOutStderr},
+				},
+				Commands: []gates.CommandOutcome{
+					{ID: secretHeldOutRule, Status: gates.StatusFail, Stdout: secretHeldOutStdout, Stderr: secretHeldOutStderr},
+				},
+			},
+		},
+	}
+	failPublic := report.ApplyDisclosureWithOptions(failFull, contract.DisclosureSummary, report.DisclosureOptions{
+		HeldOutRuleAliases: c.Gates.HeldOut.RuleAliases(),
+	})
+
+	if _, err := st.RecordVerifyRun(passVerdict1, passVerdict1, store.Provenance{
+		Model: "model-a", Harness: "pi", TaskID: "CMP-1", Label: "cand-a", TokensIn: 100, TokensOut: 50, CostUSD: 0.01,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordVerifyRun(passVerdict2, passVerdict2, store.Provenance{
+		Model: "model-a", Harness: "pi", TaskID: "CMP-1", Label: "cand-a", TokensIn: 120, TokensOut: 60, CostUSD: 0.02,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.RecordVerifyRun(failFull, failPublic, store.Provenance{
+		Model: "model-b", Harness: "pi", TaskID: "CMP-1", Label: "cand-b", TokensIn: 80, TokensOut: 40, CostUSD: 0.005,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build direct reference report from DB (identical logic to `compare --from-db`).
+	runs, err := st.ListRuns(store.RunFilter{ContractSHA: c.SHA256, BaseSHA: baseSHA, TaskID: "CMP-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	directEntries := make([]compare.Entry, len(runs))
+	for i, r := range runs {
+		directEntries[i] = compare.EntryFromRunRecord(r)
+	}
+	wantUngrouped := compare.BuildReport(compare.Report{
+		Mode:           compare.ModeFromDB,
+		ContractName:   c.Name,
+		ContractSHA256: c.SHA256,
+		BaseRef:        c.BaseRef,
+		BaseSHA:        baseSHA,
+		TaskID:         "CMP-1",
+		Entries:        directEntries,
+	})
+	wantGrouped := compare.BuildReport(compare.Report{
+		Mode:               compare.ModeFromDB,
+		ContractName:       c.Name,
+		ContractSHA256:     c.SHA256,
+		BaseRef:            c.BaseRef,
+		BaseSHA:            baseSHA,
+		TaskID:             "CMP-1",
+		GroupedByCandidate: true,
+		Entries:            directEntries,
+	})
+	if err := st.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	sockPath := filepath.Join(hostDir, "auth-cmp.sock")
+	srv, err := NewServer(ctx, ServerConfig{
+		SocketPath:   sockPath,
+		ContractPath: contractPath,
+		DBPath:       dbPath,
+		VerifyFunc:   noopVerify,
+	})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	if err := srv.Start(); err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+	srvCtx, cancel := context.WithCancel(ctx)
+	done := make(chan error, 1)
+	go func() { done <- srv.Serve(srvCtx) }()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	client, err := NewClient(sockPath)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+
+	// 1. Ungrouped parity check & zero secret leakage.
+	gotUngrouped, err := client.CompareSummary(ctx, CompareSummaryParams{
+		BaseSHA: baseSHA,
+		TaskID:  "CMP-1",
+	})
+	if err != nil {
+		t.Fatalf("CompareSummary (ungrouped): %v", err)
+	}
+	gotUngrouped.Timestamp = ""
+	wantUngrouped.Timestamp = ""
+	gotRaw, err := json.Marshal(gotUngrouped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantRaw, err := json.Marshal(wantUngrouped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotRaw) != string(wantRaw) {
+		t.Fatalf("CompareSummary ungrouped mismatch with direct --from-db:\ngot:  %s\nwant: %s", string(gotRaw), string(wantRaw))
+	}
+	for _, secret := range []string{secretHeldOutStdout, secretHeldOutStderr, secretHeldOutRule, "secret_ho_dir"} {
+		if strings.Contains(string(gotRaw), secret) {
+			t.Fatalf("CompareSummary leaked held_out secret %q:\n%s", secret, string(gotRaw))
+		}
+	}
+
+	// 2. Grouped parity check (`group_by_candidate = true`).
+	gotGrouped, err := client.CompareSummary(ctx, CompareSummaryParams{
+		BaseSHA:          baseSHA,
+		TaskID:           "CMP-1",
+		GroupByCandidate: true,
+	})
+	if err != nil {
+		t.Fatalf("CompareSummary (grouped): %v", err)
+	}
+	gotGrouped.Timestamp = ""
+	wantGrouped.Timestamp = ""
+	gotGroupedRaw, _ := json.Marshal(gotGrouped)
+	wantGroupedRaw, _ := json.Marshal(wantGrouped)
+	if string(gotGroupedRaw) != string(wantGroupedRaw) {
+		t.Fatalf("CompareSummary grouped mismatch with direct --from-db:\ngot:  %s\nwant: %s", string(gotGroupedRaw), string(wantGroupedRaw))
+	}
+	if !gotGrouped.GroupedByCandidate || len(gotGrouped.Candidates) != 2 || gotGrouped.Winner != "cand-a" {
+		t.Fatalf("unexpected grouped compare summary: %+v", gotGrouped)
 	}
 }

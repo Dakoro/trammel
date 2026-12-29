@@ -121,7 +121,26 @@ sudo ./deploy/systemd/exit-service.sh \
 ## Notes on Coding Agents (Pi, Claude Code, Codex, MCP)
 
 - **CLI / tool-calling agents (Pi, bash tools):** point the agent strictly to `--authority-socket /run/trammel/<project>.sock`. Never expose `/etc/trammel/`, `/var/lib/trammel/`, or `/var/log/trammel/` to the agent environment.
-- **MCP (`trammel mcp serve --readonly`):** `mcp serve` reads `--contract` and `--db` directly in read-only mode (`?mode=ro`). Under strict UID isolation, either have the agent call the `trammel` CLI with `--authority-socket /run/trammel/<project>.sock`, or run `trammel mcp serve --readonly` under the `trammel` UID (for example via a restricted wrapper) rather than granting the agent user filesystem read access to `/etc/trammel` or `/var/lib/trammel`.
+- **MCP (`trammel mcp serve --readonly --authority-socket`):** run the read-only MCP server directly under the unprivileged agent UID, connected exclusively to `/run/trammel/<project>.sock` (no filesystem access to `/etc/trammel/` or `/var/lib/trammel/trammel.db`, authenticated via kernel `SO_PEERCRED`):
+
+```json
+{
+  "mcpServers": {
+    "trammel": {
+      "command": "/usr/local/bin/trammel",
+      "args": [
+        "mcp", "serve",
+        "--readonly",
+        "--authority-socket", "/run/trammel/<project>.sock",
+        "--mcp-audit-log", "/home/aidev/.local/state/trammel/<project>-mcp-audit.jsonl",
+        "--transport", "stdio"
+      ]
+    }
+  }
+}
+```
+
+Ensure `--mcp-audit-log` resides strictly outside the target Git repository (for example under the agent user's `~/.local/state/trammel/`).
 
 ## Automated Validation (No `sudo` Required)
 

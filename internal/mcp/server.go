@@ -3,11 +3,14 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/dakoro/trammel/internal/authority"
 	"github.com/dakoro/trammel/internal/compare"
 	"github.com/dakoro/trammel/internal/contract"
 	"github.com/dakoro/trammel/internal/gitwt"
@@ -29,10 +32,12 @@ const (
 
 // Config configures the strictly read-only Trammel MCP server.
 type Config struct {
-	Contract     *contract.Contract
-	Store        *store.Store // Optional; when non-nil it MUST be opened via store.OpenReadOnly.
-	Version      string
-	AuditLogPath string // Optional host-side JSONL audit log path (must reside outside repo).
+	Contract           *contract.Contract
+	Store              *store.Store               // Optional; when non-nil it MUST be opened via store.OpenReadOnly.
+	AuthorityClient    *authority.Client          // Optional authority daemon client; mutually exclusive with Contract and Store.
+	AuthorityPreflight *contract.PublicInspection // Optional preflight inspect result from AuthorityClient (computed automatically if nil).
+	Version            string
+	AuditLogPath       string // Optional host-side JSONL audit log path (must reside outside repo).
 }
 
 // Server wraps the configured MCP SDK server instance.
@@ -40,7 +45,11 @@ type Server struct {
 	mcp          *sdkmcp.Server
 	contract     *contract.Contract
 	store        *store.Store
+	authority    *authority.Client
 	auditLogPath string
+
+	mu          sync.RWMutex
+	contractSHA string
 }
 
 // DeadEndsListInput defines parameters for trammel_dead_ends_list.
@@ -81,9 +90,10 @@ type DeadEndsExportInput struct {
 
 // CompareSummaryInput defines parameters for trammel_compare_summary.
 type CompareSummaryInput struct {
-	ContractSHA string `json:"contract_sha,omitempty" jsonschema:"optional contract SHA-256 filter (defaults to loaded contract)"`
-	BaseSHA     string `json:"base_sha,omitempty" jsonschema:"optional base commit SHA filter"`
-	TaskID      string `json:"task_id,omitempty" jsonschema:"optional task ID filter"`
+	ContractSHA      string `json:"contract_sha,omitempty" jsonschema:"optional contract SHA-256 filter (defaults to loaded contract)"`
+	BaseSHA          string `json:"base_sha,omitempty" jsonschema:"optional base commit SHA filter"`
+	TaskID           string `json:"task_id,omitempty" jsonschema:"optional task ID filter"`
+	GroupByCandidate bool   `json:"group_by_candidate,omitempty" jsonschema:"optional aggregate replicate statistics grouped by (label, model, harness)"`
 }
 
 type deadEndsListPayload struct {
@@ -101,21 +111,61 @@ type deadEndsExportPayload struct {
 // NewServer builds a strictly read-only MCP server exposing Trammel's public
 // contract inspection, sanitized dead-end queries, and redacted compare summaries.
 func NewServer(cfg Config) (*Server, error) {
-	if cfg.Contract == nil {
-		return nil, fmt.Errorf("contract is required for MCP server")
+	hasContract := cfg.Contract != nil
+	hasAuthority := cfg.AuthorityClient != nil
+
+	if hasAuthority && (hasContract || cfg.Store != nil) {
+		return nil, fmt.Errorf("security violation: authority client is mutually exclusive with local contract and database")
 	}
-	if cfg.Store != nil && !cfg.Store.ReadOnly() {
-		return nil, fmt.Errorf("security violation: MCP server requires a read-only store opened via store.OpenReadOnly")
+	if !hasAuthority && !hasContract {
+		return nil, fmt.Errorf("contract or authority client is required for MCP server")
 	}
-	if strings.TrimSpace(cfg.AuditLogPath) != "" && cfg.Contract.CanonicalRepo != "" {
+
+	var initialSHA string
+	var repoForAudit string
+
+	if hasAuthority {
+		var preflight contract.PublicInspection
+		if cfg.AuthorityPreflight != nil {
+			preflight = *cfg.AuthorityPreflight
+		} else {
+			preflightCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			v, err := cfg.AuthorityClient.Inspect(preflightCtx)
+			if err != nil {
+				return nil, fmt.Errorf("authority preflight inspect: %w", err)
+			}
+			preflight = v
+		}
+		initialSHA = preflight.ContractSHA256
+		if strings.TrimSpace(cfg.AuditLogPath) != "" {
+			if strings.TrimSpace(preflight.Repo) == "" {
+				return nil, fmt.Errorf("security violation: authority inspect returned empty repo; cannot validate --mcp-audit-log")
+			}
+			canonRepo, err := contract.CanonicalPath(preflight.Repo)
+			if err != nil {
+				return nil, fmt.Errorf("resolve authority repo path: %w", err)
+			}
+			repoForAudit = canonRepo
+		}
+	} else {
+		if cfg.Store != nil && !cfg.Store.ReadOnly() {
+			return nil, fmt.Errorf("security violation: MCP server requires a read-only store opened via store.OpenReadOnly")
+		}
+		initialSHA = cfg.Contract.SHA256
+		repoForAudit = cfg.Contract.CanonicalRepo
+	}
+
+	if strings.TrimSpace(cfg.AuditLogPath) != "" && repoForAudit != "" {
 		canonAudit, err := contract.CanonicalPath(cfg.AuditLogPath)
 		if err != nil {
 			return nil, fmt.Errorf("resolve mcp audit log path: %w", err)
 		}
-		if contract.IsPathWithin(cfg.Contract.CanonicalRepo, canonAudit) {
-			return nil, fmt.Errorf("security violation: --mcp-audit-log (%q) must reside outside repo (%q)", cfg.AuditLogPath, cfg.Contract.CanonicalRepo)
+		if contract.IsPathWithin(repoForAudit, canonAudit) {
+			return nil, fmt.Errorf("security violation: --mcp-audit-log (%q) must reside outside repo (%q)", cfg.AuditLogPath, repoForAudit)
 		}
 	}
+
 	ver := cfg.Version
 	if ver == "" {
 		ver = "dev"
@@ -128,13 +178,33 @@ func NewServer(cfg Config) (*Server, error) {
 		}, nil),
 		contract:     cfg.Contract,
 		store:        cfg.Store,
+		authority:    cfg.AuthorityClient,
 		auditLogPath: strings.TrimSpace(cfg.AuditLogPath),
+		contractSHA:  initialSHA,
 	}
 
 	s.registerDeterministicListingMiddleware()
 	s.registerTools()
 	s.registerResources()
 	return s, nil
+}
+
+func (s *Server) currentContractSHA() string {
+	if s.contract != nil {
+		return s.contract.SHA256
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.contractSHA
+}
+
+func (s *Server) setContractSHA(sha string) {
+	if sha == "" || s.contract != nil {
+		return
+	}
+	s.mu.Lock()
+	s.contractSHA = sha
+	s.mu.Unlock()
 }
 
 // registerDeterministicListingMiddleware guarantees stable alphabetical ordering
@@ -190,7 +260,19 @@ func (s *Server) registerTools() {
 		Annotations: readOnlyAnnotations("Inspect Trammel Contract"),
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in struct{}) (*sdkmcp.CallToolResult, any, error) {
 		start := time.Now()
-		raw, err := json.MarshalIndent(s.contract.Inspect(), "", "  ")
+		var view contract.PublicInspection
+		if s.authority != nil {
+			v, err := s.authority.Inspect(ctx)
+			if err != nil {
+				s.writeAudit(ctx, AuditKindTool, ToolInspect, in, start, 0, err)
+				return nil, nil, err
+			}
+			s.setContractSHA(v.ContractSHA256)
+			view = v
+		} else {
+			view = s.contract.Inspect()
+		}
+		raw, err := json.MarshalIndent(view, "", "  ")
 		if err != nil {
 			retErr := fmt.Errorf("marshal public inspection: %w", err)
 			s.writeAudit(ctx, AuditKindTool, ToolInspect, in, start, 0, retErr)
@@ -207,35 +289,57 @@ func (s *Server) registerTools() {
 		Annotations: readOnlyAnnotations("List Known Dead-Ends"),
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in DeadEndsListInput) (*sdkmcp.CallToolResult, any, error) {
 		start := time.Now()
-		if s.store == nil {
-			retErr := fmt.Errorf("read-only database is not configured (--db required)")
-			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsList, in, start, 0, retErr)
-			return nil, nil, retErr
-		}
-		sinceCutoff, err := store.ParseSinceFilter(in.Since, time.Now())
-		if err != nil {
-			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsList, in, start, 0, err)
-			return nil, nil, err
-		}
 		limit := in.Limit
 		if limit <= 0 {
 			limit = 50
 		}
-		items, err := s.store.ListDeadEnds(store.DeadEndFilter{
-			ContractSHA: in.ContractSHA,
-			BaseSHA:     in.BaseSHA,
-			Since:       sinceCutoff,
-			Model:       in.Model,
-			Harness:     in.Harness,
-			Gate:        in.Gate,
-			TaskID:      in.TaskID,
-			Limit:       limit,
-		})
-		if err != nil {
-			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsList, in, start, 0, err)
-			return nil, nil, err
+		var exported []store.ExportedDeadEnd
+		if s.authority != nil {
+			payload, err := s.authority.DeadEndsList(ctx, authority.DeadEndsListParams{
+				ContractSHA: in.ContractSHA,
+				BaseSHA:     in.BaseSHA,
+				Since:       in.Since,
+				Model:       in.Model,
+				Harness:     in.Harness,
+				Gate:        in.Gate,
+				TaskID:      in.TaskID,
+				Limit:       limit,
+			})
+			if err != nil {
+				s.writeAudit(ctx, AuditKindTool, ToolDeadEndsList, in, start, 0, err)
+				return nil, nil, err
+			}
+			exported = payload.DeadEnds
+			if exported == nil {
+				exported = []store.ExportedDeadEnd{}
+			}
+		} else {
+			if s.store == nil {
+				retErr := fmt.Errorf("read-only database is not configured (--db required)")
+				s.writeAudit(ctx, AuditKindTool, ToolDeadEndsList, in, start, 0, retErr)
+				return nil, nil, retErr
+			}
+			sinceCutoff, err := store.ParseSinceFilter(in.Since, time.Now())
+			if err != nil {
+				s.writeAudit(ctx, AuditKindTool, ToolDeadEndsList, in, start, 0, err)
+				return nil, nil, err
+			}
+			items, err := s.store.ListDeadEnds(store.DeadEndFilter{
+				ContractSHA: in.ContractSHA,
+				BaseSHA:     in.BaseSHA,
+				Since:       sinceCutoff,
+				Model:       in.Model,
+				Harness:     in.Harness,
+				Gate:        in.Gate,
+				TaskID:      in.TaskID,
+				Limit:       limit,
+			})
+			if err != nil {
+				s.writeAudit(ctx, AuditKindTool, ToolDeadEndsList, in, start, 0, err)
+				return nil, nil, err
+			}
+			exported = store.BuildExportedDeadEnds(items, s.contract.Gates.HeldOut.RuleAliases())
 		}
-		exported := store.BuildExportedDeadEnds(items, s.contract.Gates.HeldOut.RuleAliases())
 		raw, err := json.MarshalIndent(deadEndsListPayload{
 			SchemaVersion: contract.SchemaVersion1,
 			Count:         len(exported),
@@ -257,38 +361,58 @@ func (s *Server) registerTools() {
 		Annotations: readOnlyAnnotations("Check Diff Against Dead-Ends"),
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in DeadEndsCheckInput) (*sdkmcp.CallToolResult, any, error) {
 		start := time.Now()
-		if s.store == nil {
-			retErr := fmt.Errorf("read-only database is not configured (--db required)")
-			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsCheck, in, start, 0, retErr)
-			return nil, nil, retErr
-		}
-		diffSHA := report.DiffSHA256([]byte(in.Diff))
-		ref := strings.TrimSpace(in.BaseRef)
-		if ref == "" {
-			ref = s.contract.BaseRef
-		}
+		var out DeadEndsCheckOutput
+		if s.authority != nil {
+			payload, err := s.authority.DeadEndsCheck(ctx, authority.DeadEndsCheckParams{
+				Diff:    in.Diff,
+				BaseRef: in.BaseRef,
+			})
+			if err != nil {
+				s.writeAudit(ctx, AuditKindTool, ToolDeadEndsCheck, in, start, 0, err)
+				return nil, nil, err
+			}
+			s.setContractSHA(payload.ContractSHA256)
+			out = DeadEndsCheckOutput{
+				Known:          payload.Matched,
+				ContractSHA256: payload.ContractSHA256,
+				BaseSHA:        payload.BaseSHA,
+				DiffSHA256:     payload.DiffSHA256,
+				DeadEnd:        payload.DeadEnd,
+			}
+		} else {
+			if s.store == nil {
+				retErr := fmt.Errorf("read-only database is not configured (--db required)")
+				s.writeAudit(ctx, AuditKindTool, ToolDeadEndsCheck, in, start, 0, retErr)
+				return nil, nil, retErr
+			}
+			diffSHA := report.DiffSHA256([]byte(in.Diff))
+			ref := strings.TrimSpace(in.BaseRef)
+			if ref == "" {
+				ref = s.contract.BaseRef
+			}
 
-		baseSHA, err := s.resolveBaseRefReadOnly(ctx, ref)
-		if err != nil {
-			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsCheck, in, start, 0, err)
-			return nil, nil, err
-		}
+			baseSHA, err := s.resolveBaseRefReadOnly(ctx, ref)
+			if err != nil {
+				s.writeAudit(ctx, AuditKindTool, ToolDeadEndsCheck, in, start, 0, err)
+				return nil, nil, err
+			}
 
-		de, found, err := s.store.FindDeadEnd(s.contract.SHA256, baseSHA, diffSHA)
-		if err != nil {
-			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsCheck, in, start, 0, err)
-			return nil, nil, err
-		}
+			de, found, err := s.store.FindDeadEnd(s.contract.SHA256, baseSHA, diffSHA)
+			if err != nil {
+				s.writeAudit(ctx, AuditKindTool, ToolDeadEndsCheck, in, start, 0, err)
+				return nil, nil, err
+			}
 
-		out := DeadEndsCheckOutput{
-			Known:          found,
-			ContractSHA256: s.contract.SHA256,
-			BaseSHA:        baseSHA,
-			DiffSHA256:     diffSHA,
-		}
-		if found {
-			exported := store.BuildExportedDeadEnds([]store.DeadEnd{de}, s.contract.Gates.HeldOut.RuleAliases())
-			out.DeadEnd = &exported[0]
+			out = DeadEndsCheckOutput{
+				Known:          found,
+				ContractSHA256: s.contract.SHA256,
+				BaseSHA:        baseSHA,
+				DiffSHA256:     diffSHA,
+			}
+			if found {
+				exported := store.BuildExportedDeadEnds([]store.DeadEnd{de}, s.contract.Gates.HeldOut.RuleAliases())
+				out.DeadEnd = &exported[0]
+			}
 		}
 
 		raw, err := json.MarshalIndent(out, "", "  ")
@@ -308,17 +432,52 @@ func (s *Server) registerTools() {
 		Annotations: readOnlyAnnotations("Export Dead-Ends Brief"),
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in DeadEndsExportInput) (*sdkmcp.CallToolResult, any, error) {
 		start := time.Now()
-		if s.store == nil {
-			retErr := fmt.Errorf("read-only database is not configured (--db required)")
-			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsExport, in, start, 0, retErr)
-			return nil, nil, retErr
-		}
 		format := strings.TrimSpace(in.Format)
 		if format == "" {
 			format = "markdown"
 		}
 		if format != "markdown" && format != "json" {
 			retErr := fmt.Errorf("format must be markdown or json (got %q)", format)
+			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsExport, in, start, 0, retErr)
+			return nil, nil, retErr
+		}
+
+		if s.authority != nil {
+			payload, err := s.authority.DeadEndsExport(ctx, authority.DeadEndsExportParams{
+				ContractSHA: in.ContractSHA,
+				BaseSHA:     in.BaseSHA,
+				Since:       in.Since,
+				TaskID:      in.TaskID,
+				Format:      format,
+			})
+			if err != nil {
+				s.writeAudit(ctx, AuditKindTool, ToolDeadEndsExport, in, start, 0, err)
+				return nil, nil, err
+			}
+			if format == "json" {
+				exported := payload.DeadEnds
+				if exported == nil {
+					exported = []store.ExportedDeadEnd{}
+				}
+				raw, err := json.MarshalIndent(deadEndsExportPayload{
+					SchemaVersion: contract.SchemaVersion1,
+					Count:         len(exported),
+					DeadEnds:      exported,
+				}, "", "  ")
+				if err != nil {
+					retErr := fmt.Errorf("marshal dead-ends export: %w", err)
+					s.writeAudit(ctx, AuditKindTool, ToolDeadEndsExport, in, start, 0, retErr)
+					return nil, nil, retErr
+				}
+				s.writeAudit(ctx, AuditKindTool, ToolDeadEndsExport, in, start, len(raw), nil)
+				return textResult(string(raw)), nil, nil
+			}
+			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsExport, in, start, len(payload.Markdown), nil)
+			return textResult(payload.Markdown), nil, nil
+		}
+
+		if s.store == nil {
+			retErr := fmt.Errorf("read-only database is not configured (--db required)")
 			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsExport, in, start, 0, retErr)
 			return nil, nil, retErr
 		}
@@ -367,55 +526,75 @@ func (s *Server) registerTools() {
 		Annotations: readOnlyAnnotations("Compare Runs Summary"),
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in CompareSummaryInput) (*sdkmcp.CallToolResult, any, error) {
 		start := time.Now()
-		if s.store == nil {
-			retErr := fmt.Errorf("read-only database is not configured (--db required)")
-			s.writeAudit(ctx, AuditKindTool, ToolCompareSummary, in, start, 0, retErr)
-			return nil, nil, retErr
-		}
-		contractSHA := strings.TrimSpace(in.ContractSHA)
-		contractName := ""
-		baseRef := ""
-		if contractSHA == "" {
-			contractSHA = s.contract.SHA256
-			contractName = s.contract.Name
-			baseRef = s.contract.BaseRef
+		var rep compare.Report
+		if s.authority != nil {
+			r, err := s.authority.CompareSummary(ctx, authority.CompareSummaryParams{
+				ContractSHA:      in.ContractSHA,
+				BaseSHA:          in.BaseSHA,
+				TaskID:           in.TaskID,
+				GroupByCandidate: in.GroupByCandidate,
+			})
+			if err != nil {
+				s.writeAudit(ctx, AuditKindTool, ToolCompareSummary, in, start, 0, err)
+				return nil, nil, err
+			}
+			if strings.TrimSpace(in.ContractSHA) == "" && r.ContractSHA256 != "" {
+				s.setContractSHA(r.ContractSHA256)
+			}
+			rep = r
+		} else {
+			if s.store == nil {
+				retErr := fmt.Errorf("read-only database is not configured (--db required)")
+				s.writeAudit(ctx, AuditKindTool, ToolCompareSummary, in, start, 0, retErr)
+				return nil, nil, retErr
+			}
+			contractSHA := strings.TrimSpace(in.ContractSHA)
+			contractName := ""
+			baseRef := ""
+			if contractSHA == "" {
+				contractSHA = s.contract.SHA256
+				contractName = s.contract.Name
+				baseRef = s.contract.BaseRef
+			}
+
+			runs, err := s.store.ListRuns(store.RunFilter{
+				ContractSHA: contractSHA,
+				BaseSHA:     in.BaseSHA,
+				TaskID:      in.TaskID,
+			})
+			if err != nil {
+				s.writeAudit(ctx, AuditKindTool, ToolCompareSummary, in, start, 0, err)
+				return nil, nil, err
+			}
+
+			entries := make([]compare.Entry, len(runs))
+			resolvedBaseSHA := in.BaseSHA
+			for i, rec := range runs {
+				if contractName == "" {
+					contractName = rec.ContractName
+				}
+				if baseRef == "" {
+					baseRef = rec.BaseRef
+				}
+				if resolvedBaseSHA == "" {
+					resolvedBaseSHA = rec.BaseSHA
+				}
+				// Strictly uses redacted_verdict_json (never verdict_json).
+				entries[i] = compare.EntryFromRunRecord(rec)
+			}
+
+			rep = compare.BuildReport(compare.Report{
+				Mode:               compare.ModeFromDB,
+				ContractName:       contractName,
+				ContractSHA256:     contractSHA,
+				BaseRef:            baseRef,
+				BaseSHA:            resolvedBaseSHA,
+				TaskID:             in.TaskID,
+				GroupedByCandidate: in.GroupByCandidate,
+				Entries:            entries,
+			})
 		}
 
-		runs, err := s.store.ListRuns(store.RunFilter{
-			ContractSHA: contractSHA,
-			BaseSHA:     in.BaseSHA,
-			TaskID:      in.TaskID,
-		})
-		if err != nil {
-			s.writeAudit(ctx, AuditKindTool, ToolCompareSummary, in, start, 0, err)
-			return nil, nil, err
-		}
-
-		entries := make([]compare.Entry, len(runs))
-		resolvedBaseSHA := in.BaseSHA
-		for i, rec := range runs {
-			if contractName == "" {
-				contractName = rec.ContractName
-			}
-			if baseRef == "" {
-				baseRef = rec.BaseRef
-			}
-			if resolvedBaseSHA == "" {
-				resolvedBaseSHA = rec.BaseSHA
-			}
-			// Strictly uses redacted_verdict_json (never verdict_json).
-			entries[i] = compare.EntryFromRunRecord(rec)
-		}
-
-		rep := compare.BuildReport(compare.Report{
-			Mode:           compare.ModeFromDB,
-			ContractName:   contractName,
-			ContractSHA256: contractSHA,
-			BaseRef:        baseRef,
-			BaseSHA:        resolvedBaseSHA,
-			TaskID:         in.TaskID,
-			Entries:        entries,
-		})
 		raw, err := compare.FormatJSON(rep)
 		if err != nil {
 			retErr := fmt.Errorf("marshal compare summary: %w", err)
@@ -441,7 +620,19 @@ func (s *Server) registerResources() {
 	}, func(ctx context.Context, req *sdkmcp.ReadResourceRequest) (*sdkmcp.ReadResourceResult, error) {
 		start := time.Now()
 		args := resourceAuditArgs{URI: req.Params.URI}
-		raw, err := json.MarshalIndent(s.contract.Inspect(), "", "  ")
+		var view contract.PublicInspection
+		if s.authority != nil {
+			v, err := s.authority.Inspect(ctx)
+			if err != nil {
+				s.writeAudit(ctx, AuditKindResource, ResourceContractPublicURI, args, start, 0, err)
+				return nil, err
+			}
+			s.setContractSHA(v.ContractSHA256)
+			view = v
+		} else {
+			view = s.contract.Inspect()
+		}
+		raw, err := json.MarshalIndent(view, "", "  ")
 		if err != nil {
 			retErr := fmt.Errorf("marshal public contract resource: %w", err)
 			s.writeAudit(ctx, AuditKindResource, ResourceContractPublicURI, args, start, 0, retErr)
@@ -468,6 +659,48 @@ func (s *Server) registerResources() {
 	}, func(ctx context.Context, req *sdkmcp.ReadResourceRequest) (*sdkmcp.ReadResourceResult, error) {
 		start := time.Now()
 		args := resourceAuditArgs{URI: req.Params.URI}
+		if s.authority != nil {
+			view, err := s.authority.Inspect(ctx)
+			if err != nil {
+				s.writeAudit(ctx, AuditKindResource, ResourceDeadEndsLatestURI, args, start, 0, err)
+				return nil, err
+			}
+			s.setContractSHA(view.ContractSHA256)
+			payload, err := s.authority.DeadEndsExport(ctx, authority.DeadEndsExportParams{
+				ContractSHA: view.ContractSHA256,
+				Limit:       20,
+				Format:      "markdown",
+			})
+			if err != nil {
+				var authErr *authority.Error
+				if errors.As(err, &authErr) && (authErr.Reason == authority.ReasonDBDisabled || authErr.Reason == authority.ReasonDBNotConfigured) {
+					md := store.FormatDeadEndsExportMarkdown(nil)
+					s.writeAudit(ctx, AuditKindResource, ResourceDeadEndsLatestURI, args, start, len(md), nil)
+					return &sdkmcp.ReadResourceResult{
+						Contents: []*sdkmcp.ResourceContents{
+							{
+								URI:      req.Params.URI,
+								MIMEType: "text/markdown",
+								Text:     md,
+							},
+						},
+					}, nil
+				}
+				s.writeAudit(ctx, AuditKindResource, ResourceDeadEndsLatestURI, args, start, 0, err)
+				return nil, err
+			}
+			s.writeAudit(ctx, AuditKindResource, ResourceDeadEndsLatestURI, args, start, len(payload.Markdown), nil)
+			return &sdkmcp.ReadResourceResult{
+				Contents: []*sdkmcp.ResourceContents{
+					{
+						URI:      req.Params.URI,
+						MIMEType: "text/markdown",
+						Text:     payload.Markdown,
+					},
+				},
+			}, nil
+		}
+
 		if s.store == nil {
 			md := store.FormatDeadEndsExportMarkdown(nil)
 			s.writeAudit(ctx, AuditKindResource, ResourceDeadEndsLatestURI, args, start, len(md), nil)

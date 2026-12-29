@@ -56,7 +56,7 @@ func (s *Server) writeAudit(ctx context.Context, kind, name string, args any, st
 		Timestamp:      time.Now().UTC().Format(time.RFC3339),
 		Kind:           kind,
 		Name:           name,
-		ContractSHA256: s.contract.SHA256,
+		ContractSHA256: s.currentContractSHA(),
 		ArgsSHA256:     hashCanonicalArgs(args),
 		DurationMS:     time.Since(start).Milliseconds(),
 		Status:         AuditStatusOK,
