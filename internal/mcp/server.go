@@ -62,11 +62,11 @@ type DeadEndsCheckInput struct {
 
 // DeadEndsCheckOutput defines the structured result of trammel_dead_ends_check.
 type DeadEndsCheckOutput struct {
-	Known          bool           `json:"known"`
-	ContractSHA256 string         `json:"contract_sha256"`
-	BaseSHA        string         `json:"base_sha"`
-	DiffSHA256     string         `json:"diff_sha256"`
-	DeadEnd        *store.DeadEnd `json:"dead_end,omitempty"`
+	Known          bool                   `json:"known"`
+	ContractSHA256 string                 `json:"contract_sha256"`
+	BaseSHA        string                 `json:"base_sha"`
+	DiffSHA256     string                 `json:"diff_sha256"`
+	DeadEnd        *store.ExportedDeadEnd `json:"dead_end,omitempty"`
 }
 
 // DeadEndsExportInput defines parameters for trammel_dead_ends_export.
@@ -86,9 +86,9 @@ type CompareSummaryInput struct {
 }
 
 type deadEndsListPayload struct {
-	SchemaVersion int             `json:"schema_version"`
-	Count         int             `json:"count"`
-	DeadEnds      []store.DeadEnd `json:"dead_ends"`
+	SchemaVersion int                     `json:"schema_version"`
+	Count         int                     `json:"count"`
+	DeadEnds      []store.ExportedDeadEnd `json:"dead_ends"`
 }
 
 type deadEndsExportPayload struct {
@@ -177,7 +177,7 @@ func (s *Server) registerTools() {
 	// 2. trammel_dead_ends_list
 	sdkmcp.AddTool[DeadEndsListInput, any](s.mcp, &sdkmcp.Tool{
 		Name:        ToolDeadEndsList,
-		Description: "List sanitized dead-ends from the read-only host SQLite database with optional filters (including base_sha and since).",
+		Description: "List strictly typed, bounded dead-ends (free of raw summaries/counterexamples) from the read-only host SQLite database with optional filters (including base_sha and since).",
 		Annotations: readOnlyAnnotations("List Known Dead-Ends"),
 	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, in DeadEndsListInput) (*sdkmcp.CallToolResult, any, error) {
 		start := time.Now()
@@ -209,13 +209,11 @@ func (s *Server) registerTools() {
 			s.writeAudit(ctx, AuditKindTool, ToolDeadEndsList, in, start, 0, err)
 			return nil, nil, err
 		}
-		for i := range items {
-			items[i] = store.SanitizeDeadEnd(items[i])
-		}
+		exported := store.BuildExportedDeadEnds(items, s.contract.Gates.HeldOut.RuleAliases())
 		raw, err := json.MarshalIndent(deadEndsListPayload{
 			SchemaVersion: contract.SchemaVersion1,
-			Count:         len(items),
-			DeadEnds:      items,
+			Count:         len(exported),
+			DeadEnds:      exported,
 		}, "", "  ")
 		if err != nil {
 			retErr := fmt.Errorf("marshal dead-ends list: %w", err)
@@ -263,8 +261,8 @@ func (s *Server) registerTools() {
 			DiffSHA256:     diffSHA,
 		}
 		if found {
-			sanitized := store.SanitizeDeadEnd(de)
-			out.DeadEnd = &sanitized
+			exported := store.BuildExportedDeadEnds([]store.DeadEnd{de}, s.contract.Gates.HeldOut.RuleAliases())
+			out.DeadEnd = &exported[0]
 		}
 
 		raw, err := json.MarshalIndent(out, "", "  ")

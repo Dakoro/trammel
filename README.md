@@ -103,14 +103,15 @@ make demo
 - Optional `--mcp-audit-log <host-jsonl>` (must reside outside `repo`) appends one `Flock`-synchronized JSONL audit record (`0600`) per tool call and resource read with `args_sha256` (never raw diffs or cleartext arguments), `duration_ms`, `status`, and `result_bytes`.
 - When `--db` is supplied, `trammel` validates host/repo separation and opens SQLite with `?mode=ro` + `PRAGMA query_only = ON;` (never creates a missing DB file, never runs migrations or writes).
 - No tool or resource can access `gates.held_out.host_dir`, held-out commands, or raw `runs.verdict_json`.
+- All MCP `dead-ends` tools and resources (`trammel_dead_ends_list`, `trammel_dead_ends_check`, `trammel_dead_ends_export`, `trammel://dead-ends/latest`) expose strictly typed, bounded records only (never free-text `summary` or `counterexample`, blocking MCP06/ASI06 prompt injection).
 
 ### Exposed Tools (all annotated `readOnlyHint: true`)
 
 | Tool | Description |
 | --- | --- |
 | `trammel_inspect` | Public non-leaking contract view identical to `trammel inspect --format json` |
-| `trammel_dead_ends_list` | Filter sanitized dead-ends (`contract_sha`, `base_sha`, `since`, `model`, `harness`, `gate`, `task_id`, `limit`) |
-| `trammel_dead_ends_check` | In-memory dead-end check (`diff`, optional `base_ref` resolved read-only via `git rev-parse`, zero worktrees) returning `{known, dead_end?}` |
+| `trammel_dead_ends_list` | Filter strictly typed, bounded dead-ends (`contract_sha`, `base_sha`, `since`, `model`, `harness`, `gate`, `task_id`, `limit`; no free-text `summary`/`counterexample`) |
+| `trammel_dead_ends_check` | In-memory dead-end check (`diff`, optional `base_ref` resolved read-only via `git rev-parse`, zero worktrees) returning `{known, dead_end?}` with strictly typed, bounded fields only |
 | `trammel_dead_ends_export` | Export strictly typed, bounded dead-end records (`contract_sha`, `base_sha`, `since`, `task_id`, `format`: `markdown\|json`) free of untrusted free-text summaries/counterexamples |
 | `trammel_compare_summary` | Read-only `--from-db` ranking computed strictly from `redacted_verdict_json` |
 
