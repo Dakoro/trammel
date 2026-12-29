@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dakoro/trammel/internal/authority"
 	"github.com/dakoro/trammel/internal/contract"
 	"github.com/dakoro/trammel/internal/gitwt"
 	"github.com/dakoro/trammel/internal/report"
@@ -57,6 +58,7 @@ func runDeadEnds(ctx context.Context, args []string, stdin io.Reader, stdout, st
 	}
 
 	parentDB := fs.String("db", "", "host-side SQLite database path")
+	parentSock := fs.String("authority-socket", "", "Unix socket of a running trammel authority serve daemon")
 	parentFormat := fs.String("format", "", "output format")
 
 	if err := fs.Parse(args); err != nil {
@@ -81,13 +83,13 @@ func runDeadEnds(ctx context.Context, args []string, stdin io.Reader, stdout, st
 
 	switch subcmd {
 	case "list":
-		return runDeadEndsList(subArgs, *parentDB, *parentFormat, jsonMode, stdout, stderr)
+		return runDeadEndsList(ctx, subArgs, *parentDB, *parentSock, *parentFormat, jsonMode, stdout, stderr)
 	case "show":
 		return runDeadEndsShow(subArgs, *parentDB, *parentFormat, jsonMode, stdout, stderr)
 	case "check":
-		return runDeadEndsCheck(ctx, subArgs, *parentDB, *parentFormat, jsonMode, stdin, stdout, stderr)
+		return runDeadEndsCheck(ctx, subArgs, *parentDB, *parentSock, *parentFormat, jsonMode, stdin, stdout, stderr)
 	case "export":
-		return runDeadEndsExport(subArgs, *parentDB, *parentFormat, jsonMode, stdout, stderr)
+		return runDeadEndsExport(ctx, subArgs, *parentDB, *parentSock, *parentFormat, jsonMode, stdout, stderr)
 	case "help", "-h", "--help":
 		printDeadEndsUsage(stdout)
 		return ExitPass
@@ -108,7 +110,7 @@ Subcommands:
 `)
 }
 
-func runDeadEndsList(args []string, parentDB, parentFormat string, jsonMode bool, stdout, stderr io.Writer) int {
+func runDeadEndsList(ctx context.Context, args []string, parentDB, parentSock, parentFormat string, jsonMode bool, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dead-ends list", flag.ContinueOnError)
 	var flagErrBuf bytes.Buffer
 	if jsonMode {
@@ -123,6 +125,7 @@ func runDeadEndsList(args []string, parentDB, parentFormat string, jsonMode bool
 	}
 
 	dbPath := fs.String("db", parentDB, "host-side SQLite database path")
+	authoritySocket := fs.String("authority-socket", parentSock, "Unix socket of a running trammel authority serve daemon")
 	format := fs.String("format", defaultFmt, "output format: human|json")
 	contractSHA := fs.String("contract-sha", "", "filter by contract SHA-256")
 	baseSHA := fs.String("base-sha", "", "filter by base commit SHA")
@@ -151,11 +154,52 @@ func runDeadEndsList(args []string, parentDB, parentFormat string, jsonMode bool
 	if *format != "human" && *format != "json" {
 		return emitError(false, stdout, stderr, fmt.Sprintf("--format must be human or json (got %q)", *format))
 	}
-	if *dbPath == "" {
-		return emitError(jsonMode, stdout, stderr, "--db is required")
-	}
 	if *limit < 1 {
 		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--limit must be >= 1 (got %d)", *limit))
+	}
+
+	if strings.TrimSpace(*authoritySocket) != "" {
+		resp, err := authority.Call(ctx, *authoritySocket, authority.OpDeadEndsList, authority.DeadEndsListParams{
+			ContractSHA: *contractSHA,
+			BaseSHA:     *baseSHA,
+			Since:       *since,
+			Model:       *model,
+			Harness:     *harness,
+			Gate:        *gate,
+			TaskID:      *taskID,
+			Limit:       *limit,
+		})
+		if err != nil {
+			return emitError(jsonMode, stdout, stderr, err.Error())
+		}
+		if resp.ExitCode != ExitPass {
+			return emitErrorWithReason(jsonMode, stdout, stderr, resp.Reason, resp.Error)
+		}
+		var payload authority.DeadEndsListPayload
+		if err := json.Unmarshal(resp.Payload, &payload); err != nil {
+			return emitError(jsonMode, stdout, stderr, fmt.Sprintf("decode authority dead-ends list: %v", err))
+		}
+		if *format == "json" {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(payload); err != nil {
+				return emitError(true, stdout, stderr, fmt.Sprintf("encode json: %v", err))
+			}
+			return ExitPass
+		}
+		if len(payload.DeadEnds) == 0 {
+			fmt.Fprintln(stdout, "No dead-ends recorded.")
+			return ExitPass
+		}
+		for _, de := range payload.DeadEnds {
+			fmt.Fprintf(stdout, "#%d  %s  [gate=%s rule=%s code=%s occ=%d diff=%s]\n",
+				de.ID, de.LastSeenAt, de.FailedGate, de.RuleID, de.ErrorCode, de.Occurrences, shortHash(de.DiffSHA256))
+		}
+		return ExitPass
+	}
+
+	if *dbPath == "" {
+		return emitError(jsonMode, stdout, stderr, "--db or --authority-socket is required")
 	}
 	sinceCutoff, err := store.ParseSinceFilter(*since, time.Now())
 	if err != nil {
@@ -292,7 +336,7 @@ func runDeadEndsShow(args []string, parentDB, parentFormat string, jsonMode bool
 	return ExitPass
 }
 
-func runDeadEndsCheck(ctx context.Context, args []string, parentDB, parentFormat string, jsonMode bool, stdin io.Reader, stdout, stderr io.Writer) int {
+func runDeadEndsCheck(ctx context.Context, args []string, parentDB, parentSock, parentFormat string, jsonMode bool, stdin io.Reader, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dead-ends check", flag.ContinueOnError)
 	var flagErrBuf bytes.Buffer
 	if jsonMode {
@@ -307,6 +351,7 @@ func runDeadEndsCheck(ctx context.Context, args []string, parentDB, parentFormat
 	}
 
 	dbPath := fs.String("db", parentDB, "host-side SQLite database path")
+	authoritySocket := fs.String("authority-socket", parentSock, "Unix socket of a running trammel authority serve daemon")
 	format := fs.String("format", defaultFmt, "output format: human|json")
 	contractPath := fs.String("contract", "", "path to trammel.toml")
 	diffPath := fs.String("diff", "", "path to unified diff file (or '-' for stdin)")
@@ -331,14 +376,52 @@ func runDeadEndsCheck(ctx context.Context, args []string, parentDB, parentFormat
 	if *format != "human" && *format != "json" {
 		return emitError(false, stdout, stderr, fmt.Sprintf("--format must be human or json (got %q)", *format))
 	}
+	if *diffPath == "" {
+		return emitError(jsonMode, stdout, stderr, "--diff is required")
+	}
+
+	if strings.TrimSpace(*authoritySocket) != "" {
+		rawDiff, err := gitwt.ExtractDiffFromFile(*diffPath, stdin)
+		if err != nil {
+			return emitError(jsonMode, stdout, stderr, err.Error())
+		}
+		resp, err := authority.Call(ctx, *authoritySocket, authority.OpDeadEndsCheck, authority.DeadEndsCheckParams{
+			Diff:    string(rawDiff),
+			BaseRef: *baseOverride,
+		})
+		if err != nil {
+			return emitError(jsonMode, stdout, stderr, err.Error())
+		}
+		if resp.ExitCode == ExitError {
+			return emitErrorWithReason(jsonMode, stdout, stderr, resp.Reason, resp.Error)
+		}
+		var payload authority.DeadEndsCheckPayload
+		if err := json.Unmarshal(resp.Payload, &payload); err != nil {
+			return emitError(jsonMode, stdout, stderr, fmt.Sprintf("decode authority dead-ends check: %v", err))
+		}
+		if *format == "json" {
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(payload); err != nil {
+				return emitError(true, stdout, stderr, fmt.Sprintf("encode json: %v", err))
+			}
+			return resp.ExitCode
+		}
+		if payload.Matched && payload.DeadEnd != nil {
+			fmt.Fprintf(stdout, "KNOWN DEAD-END (#%d, gate=%s, rule=%s, code=%s, occurrences=%d)\n",
+				payload.DeadEnd.ID, payload.DeadEnd.FailedGate, payload.DeadEnd.RuleID, payload.DeadEnd.ErrorCode, payload.DeadEnd.Occurrences)
+			return ExitFail
+		}
+		fmt.Fprintf(stdout, "No known dead-end (contract=%s base=%s diff=%s)\n",
+			shortHash(payload.ContractSHA256), shortHash(payload.BaseSHA), shortHash(payload.DiffSHA256))
+		return ExitPass
+	}
+
 	if *dbPath == "" {
-		return emitError(jsonMode, stdout, stderr, "--db is required")
+		return emitError(jsonMode, stdout, stderr, "--db or --authority-socket is required")
 	}
 	if *contractPath == "" {
 		return emitError(jsonMode, stdout, stderr, "--contract is required")
-	}
-	if *diffPath == "" {
-		return emitError(jsonMode, stdout, stderr, "--diff is required")
 	}
 
 	c, err := contract.Load(*contractPath, contract.LoadOptions{
@@ -423,7 +506,7 @@ func runDeadEndsCheck(ctx context.Context, args []string, parentDB, parentFormat
 	return ExitPass
 }
 
-func runDeadEndsExport(args []string, parentDB, parentFormat string, jsonMode bool, stdout, stderr io.Writer) int {
+func runDeadEndsExport(ctx context.Context, args []string, parentDB, parentSock, parentFormat string, jsonMode bool, stdout, stderr io.Writer) int {
 	fs := flag.NewFlagSet("dead-ends export", flag.ContinueOnError)
 	var flagErrBuf bytes.Buffer
 	if jsonMode {
@@ -438,6 +521,7 @@ func runDeadEndsExport(args []string, parentDB, parentFormat string, jsonMode bo
 	}
 
 	dbPath := fs.String("db", parentDB, "host-side SQLite database path")
+	authoritySocket := fs.String("authority-socket", parentSock, "Unix socket of a running trammel authority serve daemon")
 	format := fs.String("format", defaultFmt, "export format: json|markdown")
 	contractSHA := fs.String("contract-sha", "", "filter by contract SHA-256")
 	baseSHA := fs.String("base-sha", "", "filter by base commit SHA")
@@ -462,8 +546,44 @@ func runDeadEndsExport(args []string, parentDB, parentFormat string, jsonMode bo
 	if *format != "json" && *format != "markdown" {
 		return emitError(false, stdout, stderr, fmt.Sprintf("--format must be json or markdown (got %q)", *format))
 	}
+
+	if strings.TrimSpace(*authoritySocket) != "" {
+		resp, err := authority.Call(ctx, *authoritySocket, authority.OpDeadEndsExport, authority.DeadEndsExportParams{
+			ContractSHA: *contractSHA,
+			BaseSHA:     *baseSHA,
+			Since:       *since,
+			TaskID:      *taskID,
+			Format:      *format,
+		})
+		if err != nil {
+			return emitError(jsonMode, stdout, stderr, err.Error())
+		}
+		if resp.ExitCode != ExitPass {
+			return emitErrorWithReason(jsonMode, stdout, stderr, resp.Reason, resp.Error)
+		}
+		var payload authority.DeadEndsExportPayload
+		if err := json.Unmarshal(resp.Payload, &payload); err != nil {
+			return emitError(jsonMode, stdout, stderr, fmt.Sprintf("decode authority dead-ends export: %v", err))
+		}
+		if *format == "json" {
+			out := deadEndExportJSON{
+				SchemaVersion: contract.SchemaVersion1,
+				Count:         payload.Count,
+				DeadEnds:      payload.DeadEnds,
+			}
+			enc := json.NewEncoder(stdout)
+			enc.SetIndent("", "  ")
+			if err := enc.Encode(out); err != nil {
+				return emitError(true, stdout, stderr, fmt.Sprintf("encode json: %v", err))
+			}
+			return ExitPass
+		}
+		fmt.Fprint(stdout, payload.Markdown)
+		return ExitPass
+	}
+
 	if *dbPath == "" {
-		return emitError(jsonMode, stdout, stderr, "--db is required")
+		return emitError(jsonMode, stdout, stderr, "--db or --authority-socket is required")
 	}
 	sinceCutoff, err := store.ParseSinceFilter(*since, time.Now())
 	if err != nil {

@@ -24,6 +24,7 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	contractPath := fs.String("contract", "", "optional path to trammel.toml")
 	dbPath := fs.String("db", "", "optional host-side SQLite database path")
 	repoOverride := fs.String("repo", "", "optional override repo path")
+	authoritySocket := fs.String("authority-socket", "", "optional Unix socket path of a running trammel authority serve daemon")
 	reconcile := fs.Bool("reconcile", false, "reconcile orphaned IN_FLIGHT promotions via Flock-protected promote.Reconcile")
 	format := fs.String("format", "human", "output format: human|json")
 
@@ -47,10 +48,11 @@ func runDoctor(ctx context.Context, args []string, stdout, stderr io.Writer) int
 	}
 
 	rep, exitCode := doctor.Run(ctx, doctor.Options{
-		ContractPath: *contractPath,
-		DBPath:       *dbPath,
-		RepoOverride: *repoOverride,
-		Reconcile:    *reconcile,
+		ContractPath:    *contractPath,
+		DBPath:          *dbPath,
+		RepoOverride:    *repoOverride,
+		AuthoritySocket: *authoritySocket,
+		Reconcile:       *reconcile,
 	})
 
 	if *format == "json" {

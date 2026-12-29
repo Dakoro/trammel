@@ -37,9 +37,11 @@ const (
 	MutationAddSymlink  = "add_symlink"
 	MutationPatch       = "patch"
 
-	SandboxDriverLocal     = "local"
-	SandboxDriverDocker    = "docker"
-	SandboxDriverOpenShell = "openshell"
+	SandboxDriverLocal          = "local"
+	SandboxDriverDocker         = "docker"
+	SandboxDriverPodman         = "podman"
+	SandboxDriverAppleContainer = "apple-container"
+	SandboxDriverOpenShell      = "openshell"
 
 	SandboxNetworkNone = "none"
 	SandboxNetworkHost = "host"
@@ -352,7 +354,11 @@ func ValidMetricDirection(d string) bool {
 
 // ValidSandboxDriver reports whether d is a supported sandbox runner driver.
 func ValidSandboxDriver(d string) bool {
-	return d == SandboxDriverLocal || d == SandboxDriverDocker || d == SandboxDriverOpenShell
+	return d == SandboxDriverLocal ||
+		d == SandboxDriverDocker ||
+		d == SandboxDriverPodman ||
+		d == SandboxDriverAppleContainer ||
+		d == SandboxDriverOpenShell
 }
 
 // ValidSandboxNetwork reports whether n is a supported sandbox network policy.

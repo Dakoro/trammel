@@ -55,7 +55,7 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 	disclosureFlag := fs.String("disclosure", "", "held-out disclosure level: opaque|summary|ladder|full")
 	maxHeldOutQueries := fs.Int("max-held-out-queries", 0, "override maximum distinct held-out queries per task (>0)")
 	auditLog := fs.String("audit-log", "", "host-side JSONL audit log path")
-	sandboxFlag := fs.String("sandbox", "", "sandbox runner override: local|docker|openshell")
+	sandboxFlag := fs.String("sandbox", "", "sandbox runner override: local|docker|podman|apple-container|openshell")
 	jobs := fs.Int("jobs", defaultCanaryJobs(), "maximum number of concurrent candidate workers")
 	replicates := fs.Int("replicates", 1, "number of replicate evaluations per candidate (execute mode, >= 1)")
 	groupByCandidate := fs.Bool("group-by-candidate", false, "aggregate replicate statistics grouped by (label, model, harness)")
@@ -88,7 +88,7 @@ func runCompare(ctx context.Context, args []string, stdin io.Reader, stdout, std
 		return emitError(false, stdout, stderr, fmt.Sprintf("--format must be human or json (got %q)", *format))
 	}
 	if *sandboxFlag != "" && !contract.ValidSandboxDriver(*sandboxFlag) {
-		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--sandbox must be local, docker, or openshell (got %q)", *sandboxFlag))
+		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--sandbox must be local, docker, podman, apple-container, or openshell (got %q)", *sandboxFlag))
 	}
 	if *dbPath == "" {
 		return emitError(jsonMode, stdout, stderr, "--db is required")

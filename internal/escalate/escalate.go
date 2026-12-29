@@ -125,9 +125,80 @@ func Execute(ctx context.Context, opts Options) (Summary, error) {
 		return Summary{}, err
 	}
 
-	evSHA, evBytes, evExcerpt, evTruncated, err := readEvidenceFile(opts.EvidenceFile)
+	evSHA, evBytes, evExcerpt, evTruncated, err := ReadEvidenceFile(opts.EvidenceFile)
 	if err != nil {
 		return Summary{}, err
+	}
+
+	return AppendRecord(ctx, c, baseSHA, opts.OutPath, AppendInput{
+		Reason:            opts.Reason,
+		TaskID:            opts.TaskID,
+		Model:             opts.Model,
+		Harness:           opts.Harness,
+		EvidenceSHA256:    evSHA,
+		EvidenceBytes:     evBytes,
+		EvidenceExcerpt:   evExcerpt,
+		EvidenceTruncated: evTruncated,
+	})
+}
+
+// AppendInput carries already-validated evidence metadata for AppendRecord
+// (used by both the local CLI and the authority daemon).
+type AppendInput struct {
+	Reason            string
+	TaskID            string
+	Model             string
+	Harness           string
+	EvidenceSHA256    string
+	EvidenceBytes     int64
+	EvidenceExcerpt   string
+	EvidenceTruncated bool
+}
+
+// AppendRecord writes one Flock-synchronized atomic JSONL escalation record
+// to outPath (validated outside c.CanonicalRepo) without touching trammel.db.
+func AppendRecord(ctx context.Context, c *contract.Contract, baseSHA, outPath string, in AppendInput) (Summary, error) {
+	if c == nil {
+		return Summary{}, fmt.Errorf("contract is required")
+	}
+	if !ValidReason(in.Reason) {
+		return Summary{}, fmt.Errorf("--reason must be one of %s, %s, %s (got %q)",
+			ReasonSpecConflict, ReasonInsufficientSpec, ReasonEnvDefect, in.Reason)
+	}
+	if strings.TrimSpace(outPath) == "" {
+		return Summary{}, fmt.Errorf("--out is required")
+	}
+	if in.EvidenceBytes <= 0 || len(in.EvidenceExcerpt) == 0 {
+		return Summary{}, fmt.Errorf("evidence content is empty")
+	}
+	if strings.IndexByte(in.EvidenceExcerpt, 0) >= 0 {
+		return Summary{}, fmt.Errorf("evidence appears to be binary (contains NUL byte)")
+	}
+
+	excerpt := in.EvidenceExcerpt
+	truncated := in.EvidenceTruncated
+	if len(excerpt) > MaxEvidenceExcerptBytes {
+		raw := []byte(excerpt[:MaxEvidenceExcerptBytes])
+		for len(raw) > 0 && !utf8.Valid(raw) && len(raw) > MaxEvidenceExcerptBytes-4 {
+			raw = raw[:len(raw)-1]
+		}
+		excerpt = string(raw)
+		truncated = true
+	}
+
+	evSHA := strings.TrimSpace(in.EvidenceSHA256)
+	if evSHA == "" {
+		sum := sha256.Sum256([]byte(excerpt))
+		evSHA = hex.EncodeToString(sum[:])
+	}
+
+	// Physical host/repo separation: outPath must never resolve inside repo (including dangling symlinks).
+	canonOut, err := contract.CanonicalPath(outPath)
+	if err != nil {
+		return Summary{}, fmt.Errorf("resolve --out %q: %w", outPath, err)
+	}
+	if contract.IsPathWithin(c.CanonicalRepo, canonOut) {
+		return Summary{}, fmt.Errorf("security violation: --out (%q) must reside outside repo (%q)", outPath, c.CanonicalRepo)
 	}
 
 	escID, err := newUUIDv4()
@@ -144,14 +215,14 @@ func Execute(ctx context.Context, opts Options) (Summary, error) {
 		ContractName:      c.Name,
 		ContractSHA256:    c.SHA256,
 		BaseSHA:           baseSHA,
-		TaskID:            opts.TaskID,
-		Model:             opts.Model,
-		Harness:           opts.Harness,
-		Reason:            opts.Reason,
+		TaskID:            in.TaskID,
+		Model:             in.Model,
+		Harness:           in.Harness,
+		Reason:            in.Reason,
 		EvidenceSHA256:    evSHA,
-		EvidenceBytes:     evBytes,
-		EvidenceTruncated: evTruncated,
-		EvidenceExcerpt:   evExcerpt,
+		EvidenceBytes:     in.EvidenceBytes,
+		EvidenceTruncated: truncated,
+		EvidenceExcerpt:   excerpt,
 	}
 
 	line, err := json.Marshal(rec)
@@ -160,7 +231,7 @@ func Execute(ctx context.Context, opts Options) (Summary, error) {
 	}
 	line = append(line, '\n')
 
-	absOut, err := filepath.Abs(opts.OutPath)
+	absOut, err := filepath.Abs(outPath)
 	if err != nil {
 		return Summary{}, fmt.Errorf("resolve --out path: %w", err)
 	}
@@ -174,7 +245,7 @@ func Execute(ctx context.Context, opts Options) (Summary, error) {
 		return Summary{}, fmt.Errorf("verify --out path: %w", err)
 	}
 	if contract.IsPathWithin(c.CanonicalRepo, canonOutAfter) {
-		return Summary{}, fmt.Errorf("security violation: --out (%q) must reside outside repo (%q)", opts.OutPath, c.CanonicalRepo)
+		return Summary{}, fmt.Errorf("security violation: --out (%q) must reside outside repo (%q)", outPath, c.CanonicalRepo)
 	}
 
 	unlock, err := acquireFileLock(ctx, absOut+".lock")
@@ -213,15 +284,17 @@ func Execute(ctx context.Context, opts Options) (Summary, error) {
 		ContractName:      c.Name,
 		ContractSHA256:    c.SHA256,
 		BaseSHA:           baseSHA,
-		Reason:            opts.Reason,
+		Reason:            in.Reason,
 		EvidenceSHA256:    evSHA,
-		EvidenceBytes:     evBytes,
-		EvidenceTruncated: evTruncated,
+		EvidenceBytes:     in.EvidenceBytes,
+		EvidenceTruncated: truncated,
 		Out:               absOut,
 	}, nil
 }
 
-func readEvidenceFile(path string) (shaHex string, totalBytes int64, excerpt string, truncated bool, err error) {
+// ReadEvidenceFile reads a non-empty text file, hashes its complete content,
+// rejects binary NUL bytes, and caps the inline excerpt at MaxEvidenceExcerptBytes (64 KiB).
+func ReadEvidenceFile(path string) (shaHex string, totalBytes int64, excerpt string, truncated bool, err error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return "", 0, "", false, fmt.Errorf("stat --evidence-file %q: %w", path, err)

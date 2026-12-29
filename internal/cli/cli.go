@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dakoro/trammel/internal/authority"
 	"github.com/dakoro/trammel/internal/contract"
 )
 
@@ -75,7 +76,7 @@ const (
 	ExitFail  = 1
 	ExitError = 2
 
-	Version = "0.4.1"
+	Version = "1.0.0"
 )
 
 // Run executes the trammel CLI with explicit streams and returns the process exit code.
@@ -89,7 +90,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	case "init":
 		return runInit(args[1:], stdout, stderr)
 	case "inspect":
-		return runInspect(args[1:], stdout, stderr)
+		return runInspect(ctx, args[1:], stdout, stderr)
 	case "verify":
 		return runVerify(ctx, args[1:], stdin, stdout, stderr)
 	case "canary":
@@ -112,6 +113,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runEscalate(ctx, args[1:], stdout, stderr)
 	case "doctor":
 		return runDoctor(ctx, args[1:], stdout, stderr)
+	case "authority":
+		return runAuthority(ctx, args[1:], stdout, stderr)
 	case "mcp":
 		return runMCP(ctx, args[1:], stdin, stdout, stderr)
 	case "version", "--version", "-v":
@@ -132,17 +135,18 @@ func printUsage(w io.Writer) {
 
 Usage:
   trammel init [--out trammel.toml]
-  trammel inspect --contract <path> [--repo <dir>] [--base <ref>] [--format human|json]
-  trammel verify --contract <path> (--diff <file|-> | --branch <ref> | --worktree <dir>) [--sandbox local|docker|openshell] [options]
-  trammel canary --contract <path> [--repo <dir>] [--base <ref>] [--sandbox local|docker|openshell] [--jobs N] [--only name,...] [--skip-baseline] [--no-progress] [--db <host-sqlite>] [--no-baseline-cache] [--format human|json]
-  trammel dead-ends [--db <host-sqlite>] [--format human|json] (list | show <id> | check | export) [options]
-  trammel compare --contract <path> --db <host-sqlite> --candidate <spec> [...] [--sandbox local|docker|openshell] [options]
-  trammel compare --db <host-sqlite> --from-db (--contract <path> | --contract-sha <sha>) [--base-sha <sha>] [--task-id <id>] [--format human|json]
-  trammel promote --contract <path> (--diff <file|-> | --branch <ref> | --run-id <id>) [--repo <dir>] [--target-branch <branch>] [--expect-base-sha <sha>] [--expect-contract-sha <sha>] [--db <host-sqlite>] [--mode apply|commit|ff-merge] [--commit-message <msg>] [--sign-key <host.pem> --receipt-out <path.intoto.json>] [--disclosure opaque|summary|ladder|full] [--task-id <id>] [--max-held-out-queries <N>] [--audit-log <host-path>] [--sandbox local|docker|openshell] [--dry-run] [--format human|json]
+  trammel inspect (--contract <path> | --authority-socket <path.sock>) [--repo <dir>] [--base <ref>] [--format human|json]
+  trammel verify (--contract <path> | --authority-socket <path.sock>) (--diff <file|-> | --branch <ref> | --worktree <dir>) [--sandbox local|docker|podman|apple-container|openshell] [options]
+  trammel canary --contract <path> [--repo <dir>] [--base <ref>] [--sandbox local|docker|podman|apple-container|openshell] [--jobs N] [--only name,...] [--skip-baseline] [--no-progress] [--db <host-sqlite>] [--no-baseline-cache] [--format human|json]
+  trammel dead-ends [--db <host-sqlite> | --authority-socket <path.sock>] [--format human|json] (list | show <id> | check | export) [options]
+  trammel compare --contract <path> --db <host-sqlite> --candidate <spec> [...] [--replicates N] [--group-by-candidate] [--sandbox local|docker|podman|apple-container|openshell] [options]
+  trammel compare --db <host-sqlite> --from-db (--contract <path> | --contract-sha <sha>) [--base-sha <sha>] [--task-id <id>] [--group-by-candidate] [--format human|json]
+  trammel promote (--contract <path> | --authority-socket <path.sock>) (--diff <file|-> | --branch <ref> | --run-id <id>) [--repo <dir>] [--target-branch <branch>] [--expect-base-sha <sha>] [--expect-contract-sha <sha>] [--db <host-sqlite>] [--mode apply|commit|ff-merge] [--commit-message <msg>] [--sign-key <host.pem> --receipt-out <path.intoto.json>] [--disclosure opaque|summary|ladder|full] [--task-id <id>] [--max-held-out-queries <N>] [--audit-log <host-path>] [--sandbox local|docker|podman|apple-container|openshell] [--dry-run] [--format human|json]
   trammel keygen --out-private <host.pem> --out-public <host.pub.pem> [--repo <dir>] [--format human|json]
   trammel receipt verify --receipt <path.intoto.json> --pub-key <host.pub.pem> [--repo <dir>] [--expect-commit <sha>] [--expect-contract-sha <sha>] [--format human|json]
-  trammel escalate --contract <path> --reason <spec_conflict|insufficient_spec|env_defect> --evidence-file <path> --out <host-escalations.jsonl> [--repo <dir>] [--base <ref>] [--task-id <id>] [--model <m>] [--harness <h>] [--format human|json]
-  trammel doctor [--contract <path>] [--db <host-sqlite>] [--repo <dir>] [--reconcile] [--format human|json]
+  trammel escalate (--contract <path> --out <host-escalations.jsonl> | --authority-socket <path.sock>) --reason <spec_conflict|insufficient_spec|env_defect> --evidence-file <path> [--repo <dir>] [--base <ref>] [--task-id <id>] [--model <m>] [--harness <h>] [--format human|json]
+  trammel doctor [--contract <path>] [--db <host-sqlite>] [--repo <dir>] [--authority-socket <path.sock>] [--reconcile] [--format human|json]
+  trammel authority serve --socket <path.sock> --contract <path> [--repo <dir>] [--base <ref>] [--db <host-sqlite>] [--audit-log <host-jsonl>] [--escalations-out <host-jsonl>] [--sign-key <host.pem>] [--allow-promote] [--allowed-uid <uids>] [--socket-mode 0660] [--max-diff-bytes 10485760] [--sandbox local|docker|podman|apple-container|openshell]
   trammel mcp serve --readonly --contract <path> [--db <host-sqlite>] [--repo <dir>] [--mcp-audit-log <host-jsonl>] [--transport stdio]
   trammel blind-diff --repo <dir> --base <ref> --out <dir> --manifest <host-manifest.json> [--seed N] <cond:rep:ref_or_diff> ...
   trammel score --spec <prereg.json> --manifest <host-manifest.json> --results <graded.json> [--format human|json]
@@ -190,7 +194,7 @@ func runInit(args []string, stdout, stderr io.Writer) int {
 	return ExitPass
 }
 
-func runInspect(args []string, stdout, stderr io.Writer) int {
+func runInspect(ctx context.Context, args []string, stdout, stderr io.Writer) int {
 	jsonMode := wantsJSON(args)
 	fs := flag.NewFlagSet("inspect", flag.ContinueOnError)
 	var flagErrBuf bytes.Buffer
@@ -201,6 +205,7 @@ func runInspect(args []string, stdout, stderr io.Writer) int {
 	}
 
 	contractPath := fs.String("contract", "", "path to trammel.toml")
+	authoritySocket := fs.String("authority-socket", "", "Unix socket of a running trammel authority serve daemon")
 	repoOverride := fs.String("repo", "", "override repo path from contract")
 	baseOverride := fs.String("base", "", "override base_ref from contract")
 	format := fs.String("format", "human", "output format: human|json")
@@ -219,22 +224,31 @@ func runInspect(args []string, stdout, stderr io.Writer) int {
 	if fs.NArg() > 0 {
 		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("unexpected positional arguments: %v", fs.Args()))
 	}
-	if *contractPath == "" {
-		return emitError(jsonMode, stdout, stderr, "--contract is required")
-	}
 	if *format != "human" && *format != "json" {
 		return emitError(false, stdout, stderr, fmt.Sprintf("--format must be human or json (got %q)", *format))
 	}
 
-	c, err := contract.Load(*contractPath, contract.LoadOptions{
-		RepoOverride:    *repoOverride,
-		BaseRefOverride: *baseOverride,
-	})
-	if err != nil {
-		return emitError(jsonMode, stdout, stderr, err.Error())
+	var view contract.PublicInspection
+	if strings.TrimSpace(*authoritySocket) != "" {
+		v, err := authority.PingInspect(ctx, *authoritySocket)
+		if err != nil {
+			return emitError(jsonMode, stdout, stderr, err.Error())
+		}
+		view = v
+	} else {
+		if *contractPath == "" {
+			return emitError(jsonMode, stdout, stderr, "--contract or --authority-socket is required")
+		}
+		c, err := contract.Load(*contractPath, contract.LoadOptions{
+			RepoOverride:    *repoOverride,
+			BaseRefOverride: *baseOverride,
+		})
+		if err != nil {
+			return emitError(jsonMode, stdout, stderr, err.Error())
+		}
+		view = c.Inspect()
 	}
 
-	view := c.Inspect()
 	switch *format {
 	case "json":
 		enc := json.NewEncoder(stdout)

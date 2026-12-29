@@ -7,9 +7,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
+	"github.com/dakoro/trammel/internal/authority"
 	"github.com/dakoro/trammel/internal/contract"
 	"github.com/dakoro/trammel/internal/promote"
 	"github.com/dakoro/trammel/internal/store"
@@ -29,6 +31,7 @@ const (
 	CheckSandboxRunners     = "sandbox_runners"
 	CheckDBIntegrity        = "db_integrity"
 	CheckPromoteInFlight    = "promote_in_flight"
+	CheckAuthoritySocket    = "authority_socket"
 
 	ExitPass  = 0
 	ExitFail  = 1
@@ -37,10 +40,11 @@ const (
 
 // Options configures a `trammel doctor` diagnostic (and optional reconciliation) run.
 type Options struct {
-	ContractPath string
-	DBPath       string
-	RepoOverride string
-	Reconcile    bool
+	ContractPath    string
+	DBPath          string
+	RepoOverride    string
+	AuthoritySocket string
+	Reconcile       bool
 }
 
 // Check captures the structured result of one doctor check.
@@ -165,6 +169,11 @@ func Run(ctx context.Context, opts Options) (Report, int) {
 
 	// 7. promote_in_flight (read-only inspection or Flock-protected reconcile)
 	rep.Checks = append(rep.Checks, checkPromoteInFlight(ctx, absDB, canonRepo, dbUsable, dbInsideRepo, opts.Reconcile))
+
+	// 8. authority_socket (optional)
+	if strings.TrimSpace(opts.AuthoritySocket) != "" {
+		rep.Checks = append(rep.Checks, checkAuthoritySocket(ctx, opts.AuthoritySocket, canonRepo))
+	}
 
 	hasFail := false
 	hasWarn := false
@@ -308,17 +317,29 @@ func checkSandboxRunners(ctx context.Context) Check {
 		details["docker"] = p
 	}
 	if p, err := exec.LookPath("podman"); err == nil {
-		available = append(available, "podman")
 		podInfo := map[string]any{"path": p}
 		pctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 		out, ierr := exec.CommandContext(pctx, p, "info", "--format", "{{.Host.Security.Rootless}}").Output()
 		cancel()
 		if ierr == nil {
-			podInfo["rootless"] = strings.EqualFold(strings.TrimSpace(string(out)), "true")
+			if strings.EqualFold(strings.TrimSpace(string(out)), "true") {
+				podInfo["rootless"] = true
+				available = append(available, "podman (rootless)")
+			} else {
+				podInfo["rootless"] = false
+				available = append(available, "podman (rootful)")
+			}
 		} else {
 			podInfo["rootless"] = "unknown"
+			available = append(available, "podman")
 		}
 		details["podman"] = podInfo
+	}
+	if runtime.GOOS == "darwin" {
+		if p, err := exec.LookPath("container"); err == nil {
+			available = append(available, "apple-container")
+			details["apple_container"] = p
+		}
 	}
 	if p, err := exec.LookPath("openshell"); err == nil {
 		available = append(available, "openshell")
@@ -336,7 +357,7 @@ func checkSandboxRunners(ctx context.Context) Check {
 	return Check{
 		ID:      CheckSandboxRunners,
 		Status:  StatusWarn,
-		Summary: "only local runner available (docker, podman, and openshell not found in PATH)",
+		Summary: "only local runner available (docker, podman, apple-container, and openshell not found in PATH)",
 	}
 }
 
@@ -551,6 +572,92 @@ func checkPromoteInFlight(ctx context.Context, absDB, canonRepo string, dbUsable
 		ID:      CheckPromoteInFlight,
 		Status:  StatusPass,
 		Summary: fmt.Sprintf("reconciled %d orphaned promotion(s); zero IN_FLIGHT or CONFLICT_MANUAL remaining", len(outcomes)),
+		Details: details,
+	}
+}
+
+func checkAuthoritySocket(ctx context.Context, rawSocketPath, canonRepo string) Check {
+	absSock, err := filepath.Abs(rawSocketPath)
+	if err != nil {
+		return Check{
+			ID:      CheckAuthoritySocket,
+			Status:  StatusFail,
+			Summary: fmt.Sprintf("resolve --authority-socket: %v", err),
+		}
+	}
+	if canonRepo != "" {
+		if canonSock, cErr := contract.CanonicalPath(absSock); cErr == nil && contract.IsPathWithin(canonRepo, canonSock) {
+			return Check{
+				ID:      CheckAuthoritySocket,
+				Status:  StatusFail,
+				Summary: fmt.Sprintf("security violation: authority socket (%q) resides inside repo (%q)", absSock, canonRepo),
+			}
+		}
+	}
+	info, err := os.Lstat(absSock)
+	if err != nil {
+		return Check{
+			ID:      CheckAuthoritySocket,
+			Status:  StatusFail,
+			Summary: fmt.Sprintf("authority socket %q not accessible: %v", absSock, err),
+		}
+	}
+	if info.Mode()&os.ModeSocket == 0 {
+		return Check{
+			ID:      CheckAuthoritySocket,
+			Status:  StatusFail,
+			Summary: fmt.Sprintf("path %q is not a Unix domain socket (mode=%s)", absSock, info.Mode()),
+		}
+	}
+	perm := info.Mode().Perm()
+	if perm&0o002 != 0 {
+		return Check{
+			ID:      CheckAuthoritySocket,
+			Status:  StatusFail,
+			Summary: fmt.Sprintf("authority socket %q is world-writable (mode %04o; recommend 0660)", absSock, perm),
+			Details: map[string]any{"path": absSock, "mode": fmt.Sprintf("%04o", perm)},
+		}
+	}
+
+	view, pingErr := authority.PingInspect(ctx, absSock)
+	if pingErr != nil {
+		return Check{
+			ID:      CheckAuthoritySocket,
+			Status:  StatusFail,
+			Summary: fmt.Sprintf("authority socket inspect ping failed: %v", pingErr),
+			Details: map[string]any{"path": absSock, "mode": fmt.Sprintf("%04o", perm)},
+		}
+	}
+
+	details := map[string]any{
+		"path":            absSock,
+		"mode":            fmt.Sprintf("%04o", perm),
+		"contract_name":   view.Name,
+		"contract_sha256": view.ContractSHA256,
+	}
+	curUID := uint32(os.Geteuid())
+	if sockUID, ok := fileOwnerUID(absSock); ok {
+		details["socket_uid"] = sockUID
+		details["caller_uid"] = curUID
+		if sockUID == curUID {
+			return Check{
+				ID:      CheckAuthoritySocket,
+				Status:  StatusWarn,
+				Summary: fmt.Sprintf("authority socket reachable (%s, mode %04o) but owned by same UID %d as caller (run daemon under dedicated trammel OS user for full UID isolation)", view.Name, perm, curUID),
+				Details: details,
+			}
+		}
+		return Check{
+			ID:      CheckAuthoritySocket,
+			Status:  StatusPass,
+			Summary: fmt.Sprintf("authority socket reachable (%s, mode %04o) with distinct authority UID %d (caller UID %d)", view.Name, perm, sockUID, curUID),
+			Details: details,
+		}
+	}
+	return Check{
+		ID:      CheckAuthoritySocket,
+		Status:  StatusPass,
+		Summary: fmt.Sprintf("authority socket reachable (%s, mode %04o)", view.Name, perm),
 		Details: details,
 	}
 }

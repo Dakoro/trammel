@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dakoro/trammel/internal/authority"
 	"github.com/dakoro/trammel/internal/contract"
 	"github.com/dakoro/trammel/internal/gates"
 	"github.com/dakoro/trammel/internal/gitwt"
@@ -451,6 +452,7 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	}
 
 	contractPath := fs.String("contract", "", "path to trammel.toml")
+	authoritySocket := fs.String("authority-socket", "", "Unix socket of a running trammel authority serve daemon")
 	diffPath := fs.String("diff", "", "path to unified diff file (or '-' for stdin)")
 	branchRef := fs.String("branch", "", "candidate git branch/ref to diff against base_ref")
 	worktreeDir := fs.String("worktree", "", "candidate working tree directory to diff against base_ref")
@@ -463,7 +465,7 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	auditLog := fs.String("audit-log", "", "host-side JSONL audit log path")
 	dbPath := fs.String("db", "", "host-side SQLite database path")
 	maxHeldOutQueries := fs.Int("max-held-out-queries", 0, "override maximum distinct held-out queries per task (>0)")
-	sandboxFlag := fs.String("sandbox", "", "sandbox runner override: local|docker|openshell")
+	sandboxFlag := fs.String("sandbox", "", "sandbox runner override: local|docker|podman|apple-container|openshell")
 	model := fs.String("model", "", "provenance: model identifier")
 	harness := fs.String("harness", "", "provenance: agent harness identifier")
 	harnessVersion := fs.String("harness-version", "", "provenance: agent harness version")
@@ -488,9 +490,6 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	if fs.NArg() > 0 {
 		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("unexpected positional arguments: %v", fs.Args()))
 	}
-	if *contractPath == "" {
-		return emitError(jsonMode, stdout, stderr, "--contract is required")
-	}
 	if *stage != StagePlan && *stage != StageFinal {
 		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--stage must be plan or final (got %q)", *stage))
 	}
@@ -504,7 +503,7 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--max-held-out-queries cannot be negative (got %d)", *maxHeldOutQueries))
 	}
 	if *sandboxFlag != "" && !contract.ValidSandboxDriver(*sandboxFlag) {
-		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--sandbox must be local, docker, or openshell (got %q)", *sandboxFlag))
+		return emitError(jsonMode, stdout, stderr, fmt.Sprintf("--sandbox must be local, docker, podman, apple-container, or openshell (got %q)", *sandboxFlag))
 	}
 	if *tokensIn < 0 || *tokensOut < 0 || *costUSD < 0 {
 		return emitError(jsonMode, stdout, stderr, "--tokens-in, --tokens-out, and --cost-usd cannot be negative")
@@ -522,6 +521,95 @@ func runVerify(ctx context.Context, args []string, stdin io.Reader, stdout, stde
 	}
 	if inputCount != 1 {
 		return emitError(jsonMode, stdout, stderr, "exactly one of --diff, --branch, or --worktree must be provided")
+	}
+
+	// Client-transparent proxy to `trammel authority serve` when --authority-socket is provided.
+	if strings.TrimSpace(*authoritySocket) != "" {
+		var rawDiff []byte
+		var err error
+		switch {
+		case *diffPath != "":
+			rawDiff, err = gitwt.ExtractDiffFromFile(*diffPath, stdin)
+		case *branchRef != "":
+			pubView, pErr := authority.PingInspect(ctx, *authoritySocket)
+			if pErr != nil {
+				return emitError(jsonMode, stdout, stderr, pErr.Error())
+			}
+			repoDir := *repoOverride
+			if repoDir == "" {
+				repoDir = pubView.Repo
+			}
+			baseRef := *baseOverride
+			if baseRef == "" {
+				baseRef = pubView.BaseRef
+			}
+			baseSHA, bErr := gitwt.ResolveRef(ctx, repoDir, baseRef)
+			if bErr != nil {
+				return emitError(jsonMode, stdout, stderr, bErr.Error())
+			}
+			rawDiff, err = gitwt.ExtractDiffFromBranch(ctx, repoDir, baseSHA, *branchRef)
+		case *worktreeDir != "":
+			pubView, pErr := authority.PingInspect(ctx, *authoritySocket)
+			if pErr != nil {
+				return emitError(jsonMode, stdout, stderr, pErr.Error())
+			}
+			baseRef := *baseOverride
+			if baseRef == "" {
+				baseRef = pubView.BaseRef
+			}
+			baseSHA, bErr := gitwt.ResolveRef(ctx, *worktreeDir, baseRef)
+			if bErr != nil {
+				return emitError(jsonMode, stdout, stderr, bErr.Error())
+			}
+			rawDiff, err = gitwt.ExtractDiffFromWorktree(ctx, *worktreeDir, baseSHA)
+		}
+		if err != nil {
+			return emitError(jsonMode, stdout, stderr, err.Error())
+		}
+
+		resp, err := authority.Call(ctx, *authoritySocket, authority.OpVerify, authority.VerifyParams{
+			Diff:              string(rawDiff),
+			Stage:             *stage,
+			Disclosure:        *disclosureFlag,
+			KeepGoing:         *keepGoing,
+			MaxHeldOutQueries: *maxHeldOutQueries,
+			TaskID:            *taskID,
+			Model:             *model,
+			Harness:           *harness,
+			HarnessVersion:    *harnessVersion,
+			Label:             *label,
+			TokensIn:          *tokensIn,
+			TokensOut:         *tokensOut,
+			CostUSD:           *costUSD,
+		})
+		if err != nil {
+			return emitError(jsonMode, stdout, stderr, err.Error())
+		}
+		if len(resp.Payload) == 0 {
+			return emitErrorWithReason(jsonMode, stdout, stderr, resp.Reason, resp.Error)
+		}
+		var pubV report.Verdict
+		if err := json.Unmarshal(resp.Payload, &pubV); err != nil {
+			return emitError(jsonMode, stdout, stderr, fmt.Sprintf("decode authority verify verdict: %v", err))
+		}
+		if *format == "json" {
+			data, err := report.FormatJSON(pubV)
+			if err != nil {
+				return emitError(true, stdout, stderr, fmt.Sprintf("format json: %v", err))
+			}
+			fmt.Fprintln(stdout, string(data))
+		} else {
+			if resp.ExitCode == ExitError {
+				fmt.Fprintf(stderr, "error: %s\n", pubV.Error)
+			} else {
+				fmt.Fprint(stdout, report.FormatHuman(pubV))
+			}
+		}
+		return resp.ExitCode
+	}
+
+	if *contractPath == "" {
+		return emitError(jsonMode, stdout, stderr, "--contract or --authority-socket is required")
 	}
 
 	c, err := contract.Load(*contractPath, contract.LoadOptions{

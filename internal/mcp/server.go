@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -130,9 +131,34 @@ func NewServer(cfg Config) (*Server, error) {
 		auditLogPath: strings.TrimSpace(cfg.AuditLogPath),
 	}
 
+	s.registerDeterministicListingMiddleware()
 	s.registerTools()
 	s.registerResources()
 	return s, nil
+}
+
+// registerDeterministicListingMiddleware guarantees stable alphabetical ordering
+// on tools/list (by Name) and resources/list (by URI), aligned with MCP 2026-07-28.
+func (s *Server) registerDeterministicListingMiddleware() {
+	s.mcp.AddReceivingMiddleware(func(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
+		return func(ctx context.Context, method string, req sdkmcp.Request) (sdkmcp.Result, error) {
+			res, err := next(ctx, method, req)
+			if err != nil {
+				return res, err
+			}
+			switch r := res.(type) {
+			case *sdkmcp.ListToolsResult:
+				sort.Slice(r.Tools, func(i, j int) bool {
+					return r.Tools[i].Name < r.Tools[j].Name
+				})
+			case *sdkmcp.ListResourcesResult:
+				sort.Slice(r.Resources, func(i, j int) bool {
+					return r.Resources[i].URI < r.Resources[j].URI
+				})
+			}
+			return res, nil
+		}
+	})
 }
 
 // MCPServer returns the underlying SDK server (useful for in-memory transport tests).

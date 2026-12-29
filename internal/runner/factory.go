@@ -23,7 +23,7 @@ func NewForContract(ctx context.Context, c *contract.Contract, sandboxOverride s
 	}
 	if strings.TrimSpace(sandboxOverride) != "" {
 		if !contract.ValidSandboxDriver(sandboxOverride) {
-			return nil, fmt.Errorf("--sandbox must be local, docker, or openshell (got %q)", sandboxOverride)
+			return nil, fmt.Errorf("--sandbox must be local, docker, podman, apple-container, or openshell (got %q)", sandboxOverride)
 		}
 		driver = sandboxOverride
 	}
@@ -69,6 +69,47 @@ func NewForContract(ctx context.Context, c *contract.Contract, sandboxOverride s
 			return nil, err
 		}
 		return dr, nil
+
+	case contract.SandboxDriverPodman:
+		if c.Sandbox == nil || strings.TrimSpace(c.Sandbox.Image) == "" {
+			return nil, fmt.Errorf("podman sandbox requires [sandbox].image in contract")
+		}
+		pr, err := NewPodmanRunner(PodmanConfig{
+			Image:         c.Sandbox.Image,
+			Network:       c.Sandbox.EffectiveNetwork(),
+			ReadOnlyRoot:  c.Sandbox.EffectiveReadOnlyRoot(),
+			CPUs:          c.Sandbox.CPUs,
+			Memory:        c.Sandbox.Memory,
+			Workdir:       c.Sandbox.EffectiveWorkdir(),
+			ExtraROMounts: extraMounts,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := pr.Preflight(ctx); err != nil {
+			return nil, err
+		}
+		return pr, nil
+
+	case contract.SandboxDriverAppleContainer:
+		if c.Sandbox == nil || strings.TrimSpace(c.Sandbox.Image) == "" {
+			return nil, fmt.Errorf("apple-container sandbox requires [sandbox].image in contract")
+		}
+		ar, err := NewAppleContainerRunner(AppleContainerConfig{
+			Image:         c.Sandbox.Image,
+			Network:       c.Sandbox.EffectiveNetwork(),
+			CPUs:          c.Sandbox.CPUs,
+			Memory:        c.Sandbox.Memory,
+			Workdir:       c.Sandbox.EffectiveWorkdir(),
+			ExtraROMounts: extraMounts,
+		})
+		if err != nil {
+			return nil, err
+		}
+		if err := ar.Preflight(ctx); err != nil {
+			return nil, err
+		}
+		return ar, nil
 
 	case contract.SandboxDriverOpenShell:
 		var bin, profile, image, network, workdir string

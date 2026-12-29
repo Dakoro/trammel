@@ -668,4 +668,44 @@ timeout = "10s"
 	if hex.EncodeToString(dbSHABefore[:]) != hex.EncodeToString(dbSHAAfter[:]) {
 		t.Fatalf("DB modified during read-only MCP session")
 	}
+
+	// Deterministic alphabetical ordering on tools/list and resources/list across consecutive calls.
+	wantToolOrder := []string{
+		trammelmcp.ToolCompareSummary,
+		trammelmcp.ToolDeadEndsCheck,
+		trammelmcp.ToolDeadEndsExport,
+		trammelmcp.ToolDeadEndsList,
+		trammelmcp.ToolInspect,
+	}
+	wantResourceOrder := []string{
+		trammelmcp.ResourceContractPublicURI,
+		trammelmcp.ResourceDeadEndsLatestURI,
+	}
+	for iter := 0; iter < 5; iter++ {
+		toolsRes, err := session.ListTools(ctx, &sdkmcp.ListToolsParams{})
+		if err != nil {
+			t.Fatalf("ListTools iter %d: %v", iter, err)
+		}
+		if len(toolsRes.Tools) != len(wantToolOrder) {
+			t.Fatalf("ListTools iter %d count mismatch: %d", iter, len(toolsRes.Tools))
+		}
+		for i, want := range wantToolOrder {
+			if toolsRes.Tools[i].Name != want {
+				t.Fatalf("ListTools iter %d index %d: got %q, want %q", iter, i, toolsRes.Tools[i].Name, want)
+			}
+		}
+
+		resList, err := session.ListResources(ctx, &sdkmcp.ListResourcesParams{})
+		if err != nil {
+			t.Fatalf("ListResources iter %d: %v", iter, err)
+		}
+		if len(resList.Resources) != len(wantResourceOrder) {
+			t.Fatalf("ListResources iter %d count mismatch: %d", iter, len(resList.Resources))
+		}
+		for i, want := range wantResourceOrder {
+			if resList.Resources[i].URI != want {
+				t.Fatalf("ListResources iter %d index %d: got %q, want %q", iter, i, resList.Resources[i].URI, want)
+			}
+		}
+	}
 }

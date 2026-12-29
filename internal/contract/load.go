@@ -688,13 +688,14 @@ func computeContractSHA256(c *Contract) (string, error) {
 func validateSandbox(c *Contract) error {
 	sb := c.Sandbox
 	if sb.Driver != "" && !ValidSandboxDriver(sb.Driver) {
-		return fmt.Errorf("sandbox.driver must be local, docker, or openshell (got %q)", sb.Driver)
+		return fmt.Errorf("sandbox.driver must be local, docker, podman, apple-container, or openshell (got %q)", sb.Driver)
 	}
 	if sb.Network != "" && !ValidSandboxNetwork(sb.Network) {
 		return fmt.Errorf("sandbox.network must be none or host (got %q)", sb.Network)
 	}
-	if sb.EffectiveDriver() == SandboxDriverDocker && strings.TrimSpace(sb.Image) == "" {
-		return fmt.Errorf("sandbox.image is required when sandbox.driver is %q", SandboxDriverDocker)
+	effDriver := sb.EffectiveDriver()
+	if (effDriver == SandboxDriverDocker || effDriver == SandboxDriverPodman || effDriver == SandboxDriverAppleContainer) && strings.TrimSpace(sb.Image) == "" {
+		return fmt.Errorf("sandbox.image is required when sandbox.driver is %q", effDriver)
 	}
 
 	effectiveWorkdir := sb.EffectiveWorkdir()

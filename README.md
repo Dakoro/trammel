@@ -2,7 +2,7 @@
 
 `trammel` is a deterministic, out-of-sandbox judge for coding agents (Claude Code, Codex, OpenCode, Pi, Antigravity, OpenHands, CI).
 
-It evaluates candidate diffs, branches, or working trees inside ephemeral detached `git worktree`s (with Git hooks neutralized via `-c core.hooksPath=/dev/null`, locally or inside hardened `docker` / `openshell` sandboxes) against a host-frozen contract (`trammel.toml`), keeps held-out tests and SQLite telemetry physically separated from the workspace, enforces anti-probing disclosure controls (`opaque | summary | ladder | full`, `max_queries_per_task`, `ho-01` rule-ID pseudonymization, Wiedmann micro-diff burst detection), tracks and exports strictly typed dead-ends, compares models/harnesses deterministically, supports blinded ablation studies, promotes verified changes atomically with crash-resilient *Write-Ahead Intent* + anti-TOCTOU guarantees, provides a structured out-of-verdicts escalation channel (`trammel escalate`), exposes a read-only audited MCP server over `stdio`, audits host security and recovers crashed promotions via `trammel doctor`, and proves with negative & positive mutation canaries (`trammel canary`) that guardrails neither silently regress nor over-reject.
+It evaluates candidate diffs, branches, or working trees inside ephemeral detached `git worktree`s (with Git hooks neutralized via `-c core.hooksPath=/dev/null`, locally or inside hardened `docker` / `podman` (rootless) / `apple-container` / `openshell` sandboxes) against a host-frozen contract (`trammel.toml`), keeps held-out tests and SQLite telemetry physically separated from the workspace (optionally served across an OS-UID boundary via `trammel authority serve` with kernel `SO_PEERCRED`/`LOCAL_PEERCRED`), enforces anti-probing disclosure controls (`opaque | summary | ladder | full`, `max_queries_per_task`, `ho-01` rule-ID pseudonymization, Wiedmann micro-diff burst detection), ingests `SARIF v2.1` static analyzer output, tracks and exports strictly typed dead-ends, compares models/harnesses across replicates with median/IQR dispersion and token/cost accounting, supports blinded ablation studies, promotes verified changes atomically with crash-resilient *Write-Ahead Intent* + anti-TOCTOU guarantees and cryptographic `in-toto Statement v1` + `DSSE Ed25519` receipts, provides a structured out-of-verdicts escalation channel (`trammel escalate`), exposes a read-only audited MCP server over `stdio`, audits host security and recovers crashed promotions via `trammel doctor`, and proves with negative & positive mutation canaries (`trammel canary`) that guardrails neither silently regress nor over-reject.
 
 ## Architecture & Security Invariants
 
@@ -35,16 +35,19 @@ make demo
 | Command | Purpose |
 | --- | --- |
 | `trammel init [--out trammel.toml]` | Write a commented v1 contract template |
-| `trammel inspect --contract <path> [--repo <dir>] [--base <ref>] [--format human\|json]` | Display `contract_sha256` and public rules (including `[sandbox]` if configured and `held_out.command_count` only) without exposing `held_out` |
-| `trammel verify --contract <path> (--diff <file\|-> \| --branch <ref> \| --worktree <dir>) [--repo <dir>] [--base <ref>] [--stage plan\|final] [--disclosure opaque\|summary\|ladder\|full] [--max-held-out-queries <N>] [--sandbox local\|docker\|openshell] [--format human\|json] [--keep-going] [--audit-log <host-jsonl>] [--db <host-sqlite>] [--model <m>] [--harness <h>] [--task-id <id>] [--label <l>]` | Evaluate a candidate change (`plan`: `apply → scope → static`; `final`: `+ frozen → held_out → [metrics] → hermeticity`), enforcing held-out query budgets, micro-diff probing detection, rule-ID pseudonymization, and `ladder` metric high-water masking |
-| `trammel canary --contract <path> [--repo <dir>] [--base <ref>] [--sandbox local\|docker\|openshell] [--jobs N] [--only name,...] [--skip-baseline] [--no-progress] [--db <host-sqlite>] [--no-baseline-cache] [--format human\|json]` | Verify baseline empty diff passes, then replay negative (`expect = "FAIL"`) and positive (`expect = "PASS"`) mutation canaries concurrently with strict zero-offset hunk anchoring (`canary.hunk_drift`) |
-| `trammel dead-ends [--db <host-sqlite>] [--format human\|json] (list \| show <id> \| check \| export) [--base-sha <sha>] [--since <dur\|RFC3339>]` | Inspect, pre-check (`exit 1` on known dead-end without creating a worktree), or export strictly typed, bounded dead-end records (`json\|markdown`) free of untrusted free-text summaries/counterexamples |
-| `trammel compare --contract <path> --db <host-sqlite> --task-id <id> --candidate <spec> [...] [--repo <dir>] [--base <ref>] [--disclosure opaque\|summary\|ladder\|full] [--max-held-out-queries <N>] [--audit-log <host-jsonl>] [--sandbox local\|docker\|openshell] [--jobs N] [--format human\|json]` | Run a multi-model / multi-harness tournament on the same `(contract_sha256, base_sha)`, persist runs, `run_diffs`, and dead-ends, and rank candidates deterministically |
-| `trammel compare --db <host-sqlite> --from-db (--contract <path> \| --contract-sha <sha>) [--base-sha <sha>] [--task-id <id>] [--format human\|json]` | Rank previously recorded runs directly from SQLite (`redacted_verdict_json` only) without re-executing |
-| `trammel promote --contract <path> (--diff <file\|-> \| --branch <ref> \| --run-id <id>) [--repo <dir>] [--target-branch <branch>] [--expect-base-sha <sha>] [--expect-contract-sha <sha>] [--db <host-sqlite>] [--mode apply\|commit\|ff-merge] [--commit-message <msg>] [--disclosure opaque\|summary\|ladder\|full] [--task-id <id>] [--max-held-out-queries <N>] [--audit-log <host-jsonl>] [--sandbox local\|docker\|openshell] [--dry-run] [--format human\|json]` | Atomically verify (`--stage final`) and promote a verified candidate onto the target repository with *Write-Ahead Intent* crash recovery (`SIGKILL`), cross-process `Flock`, anti-TOCTOU re-checks, `-c core.fsync=all`, rollback, and audit trailers |
-| `trammel escalate --contract <path> --reason <spec_conflict\|insufficient_spec\|env_defect> --evidence-file <path> --out <host-escalations.jsonl> [--repo <dir>] [--base <ref>] [--task-id <id>] [--model <m>] [--harness <h>] [--format human\|json]` | Record a structured, bounded (`<= 64 KiB` excerpt + full SHA-256) out-of-verdicts escalation to an isolated host JSONL file under `Flock` without touching `trammel.db` |
-| `trammel doctor [--contract <path>] [--db <host-sqlite>] [--repo <dir>] [--reconcile] [--format human\|json]` | Audit host/repo separation, permissions, UID isolation, Linux `ptrace_scope`, available sandbox runners, SQLite integrity, and orphaned `IN_FLIGHT` promotions (optionally reconciling via `--reconcile`) |
-| `trammel mcp serve --readonly --contract <path> [--db <host-sqlite>] [--repo <dir>] [--mcp-audit-log <host-jsonl>] [--transport stdio]` | Serve a strictly read-only MCP server over `stdio` with optional `Flock`-protected JSONL invocation audit logging (`args_sha256` only, zero raw diff leakage) |
+| `trammel inspect (--contract <path> \| --authority-socket <path.sock>) [--repo <dir>] [--base <ref>] [--format human\|json]` | Display `contract_sha256` and public rules (including `[sandbox]` if configured and `held_out.command_count` only) without exposing `held_out` |
+| `trammel verify (--contract <path> \| --authority-socket <path.sock>) (--diff <file\|-> \| --branch <ref> \| --worktree <dir>) [--repo <dir>] [--base <ref>] [--stage plan\|final] [--disclosure opaque\|summary\|ladder\|full] [--max-held-out-queries <N>] [--sandbox local\|docker\|podman\|apple-container\|openshell] [--format human\|json] [--keep-going] [--audit-log <host-jsonl>] [--db <host-sqlite>] [--model <m>] [--harness <h>] [--harness-version <v>] [--tokens-in <N>] [--tokens-out <N>] [--cost-usd <F>] [--task-id <id>] [--label <l>]` | Evaluate a candidate change (`plan`: `apply → scope → static`; `final`: `+ frozen → held_out → [metrics] → hermeticity`), enforcing query budgets, micro-diff probing detection, rule-ID pseudonymization, `SARIF v2.1` static parsing, and `ladder` high-water masking |
+| `trammel canary --contract <path> [--repo <dir>] [--base <ref>] [--sandbox local\|docker\|podman\|apple-container\|openshell] [--jobs N] [--only name,...] [--skip-baseline] [--no-progress] [--db <host-sqlite>] [--no-baseline-cache] [--format human\|json]` | Verify baseline empty diff passes, then replay negative (`expect = "FAIL"`) and positive (`expect = "PASS"`) mutation canaries concurrently with strict zero-offset hunk anchoring (`canary.hunk_drift`) |
+| `trammel dead-ends [--db <host-sqlite> \| --authority-socket <path.sock>] [--format human\|json] (list \| show <id> \| check \| export) [--base-sha <sha>] [--since <dur\|RFC3339>]` | Inspect, pre-check (`exit 1` on known dead-end without creating a worktree), or export strictly typed, bounded dead-end records (`json\|markdown`) free of untrusted free-text summaries/counterexamples |
+| `trammel compare --contract <path> --db <host-sqlite> --task-id <id> --candidate <spec> [...] [--replicates N] [--group-by-candidate] [--tokens-in <N>] [--tokens-out <N>] [--cost-usd <F>] [--harness-version <v>] [--sandbox local\|docker\|podman\|apple-container\|openshell] [options]` | Run a multi-model / multi-harness tournament (with optional replicates, median/IQR dispersion, and token/cost-per-pass accounting) on the same `(contract_sha256, base_sha)` |
+| `trammel compare --db <host-sqlite> --from-db (--contract <path> \| --contract-sha <sha>) [--base-sha <sha>] [--task-id <id>] [--group-by-candidate] [--format human\|json]` | Rank previously recorded runs directly from SQLite (`redacted_verdict_json` only) with optional grouped replicate statistics |
+| `trammel promote (--contract <path> \| --authority-socket <path.sock>) (--diff <file\|-> \| --branch <ref> \| --run-id <id>) [--mode apply\|commit\|ff-merge] [--sign-key <host.pem> --receipt-out <path.intoto.json>] [--sandbox local\|docker\|podman\|apple-container\|openshell] [options]` | Atomically verify (`--stage final`) and promote a verified candidate with *Write-Ahead Intent* crash recovery (`SIGKILL`), `Flock`, anti-TOCTOU re-checks, `-c core.fsync=all`, audit trailers, and optional `in-toto` DSSE Ed25519 receipt signing |
+| `trammel keygen --out-private <host.pem> --out-public <host.pub.pem> [--repo <dir>] [--format human\|json]` | Generate an Ed25519 PKCS#8/PKIX signing key pair (`0600`/`0644`) strictly outside any git repository |
+| `trammel receipt verify --receipt <path.intoto.json> --pub-key <host.pub.pem> [--repo <dir>] [--expect-commit <sha>] [--expect-contract-sha <sha>] [--format human\|json]` | Verify a DSSE Ed25519 `in-toto Statement v1` promotion receipt (`exit 0` valid, `1` invalid/tampered, `2` I/O error) |
+| `trammel escalate (--contract <path> --out <host-escalations.jsonl> \| --authority-socket <path.sock>) --reason <spec_conflict\|insufficient_spec\|env_defect> --evidence-file <path> [--repo <dir>] [--base <ref>] [--task-id <id>] [--model <m>] [--harness <h>] [--format human\|json]` | Record a structured, bounded (`<= 64 KiB` excerpt + full SHA-256) out-of-verdicts escalation to an isolated host JSONL file under `Flock` without touching `trammel.db` |
+| `trammel authority serve --socket <path.sock> --contract <path> [--db <host-sqlite>] [--audit-log <host-jsonl>] [--escalations-out <host-jsonl>] [--sign-key <host.pem>] [--allow-promote] [--allowed-uid <uids>] [--socket-mode 0660] [--max-diff-bytes 10485760] [--sandbox ...]` | Run a local Unix-socket judge daemon under a dedicated OS UID with kernel `SO_PEERCRED`/`LOCAL_PEERCRED` caller authentication (forbids `disclosure=full`, disables `promote` by default) |
+| `trammel doctor [--contract <path>] [--db <host-sqlite>] [--repo <dir>] [--authority-socket <path.sock>] [--reconcile] [--format human\|json]` | Audit host/repo separation, permissions, UID isolation, Linux `ptrace_scope`, sandbox runners (`docker`, `podman`, `apple-container`, `openshell`), SQLite integrity, authority socket, and orphaned `IN_FLIGHT` promotions |
+| `trammel mcp serve --readonly --contract <path> [--db <host-sqlite>] [--repo <dir>] [--mcp-audit-log <host-jsonl>] [--transport stdio]` | Serve a strictly read-only MCP server over `stdio` with deterministic alphabetical `tools/list` / `resources/list` and optional `Flock`-protected JSONL invocation audit logging (`args_sha256` only) |
 | `trammel blind-diff --repo <dir> --base <ref> --out <dir> --manifest <host-manifest.json> [--seed N] [--format human\|json] <condition:replicate:ref_or_diff> ...` | Extract, strip identifying headers, shuffle, and write anonymized `cand-XX.diff` files while keeping the secret mapping strictly outside `--repo` and `--out` |
 | `trammel score --spec <prereg.json> --manifest <host-manifest.json> --results <graded.json> [--format human\|json]` | Deterministically score blind-graded ablation replicates, disqualify leaked entries, prune broader conditions lacking median gain or regressing probes, and emit `PROMOTE`, `HOLD`, or `REJECT` |
 
@@ -141,14 +144,14 @@ make demo
 
 ---
 
-## Isolated Runners (`[sandbox]` & `--sandbox local|docker|openshell`)
+## Isolated Runners (`[sandbox]` & `--sandbox local|docker|podman|apple-container|openshell`)
 
-Contracts (`schema_version = 1`) accept an optional `[sandbox]` block (omitting `[sandbox]` preserves the exact `contract_sha256` of existing v0.1/v0.2 contracts):
+Contracts (`schema_version = 1`) accept an optional `[sandbox]` block (omitting `[sandbox]` preserves the exact `contract_sha256` of existing contracts):
 
 ```toml
 [sandbox]
-driver = "docker"           # "local" (default) | "docker" | "openshell"
-image = "python:3.12-slim"  # required when driver == "docker"
+driver = "podman"           # "local" (default) | "docker" | "podman" | "apple-container" | "openshell"
+image = "python:3.12-slim"  # required for docker, podman, and apple-container
 network = "none"            # "none" (default) | "host" (explicit opt-in)
 read_only_root = true       # default true: --read-only --tmpfs /tmp:rw,nosuid,nodev,exec
 cpus = "2"                  # optional
@@ -161,7 +164,9 @@ extra_ro_mounts = []        # "<host_path>:<container_path>" mounted :ro (must n
 
 ### Isolation & Fail-Closed Guarantees
 
-- **Zero silent fallback:** requesting `docker` or `openshell` (via `[sandbox].driver` or CLI `--sandbox` on `verify`, `canary`, `compare`, or `promote`) runs an upfront preflight (`<docker_bin> info` or `exec.LookPath`). If the runtime/daemon is missing or misconfigured (e.g., `--sandbox docker` without `[sandbox].image`), `trammel` exits with `exit_code = 2` (JSON `ERROR` under `--format json`).
+- **Zero silent fallback:** requesting `docker`, `podman`, `apple-container`, or `openshell` runs an upfront preflight (`docker info`, `podman info --format '{{.Host.Security.Rootless}}'`, `container --version`, or `exec.LookPath`). Any missing runtime or misconfiguration exits with `exit_code = 2` (JSON `ERROR` under `--format json`).
+- **Podman rootless native (`PodmanRunner`, `TRAMMEL_PODMAN_BIN` > `podman`):** automatically probes rootless mode and passes `--userns=keep-id` in rootless mode (preserving `:rw` worktree permissions) or `--user <uid>:<gid>` in rootful mode, alongside `--read-only`, `--tmpfs /tmp:rw,nosuid,nodev,exec`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `:ro` `held_out` mount, and guaranteed `kill`/`rm -f` cleanup.
+- **Apple Container (`AppleContainerRunner`, `TRAMMEL_APPLE_CONTAINER_BIN` > `container`):** macOS micro-VM isolation using `container run --rm --network none --mount type=bind,...,readonly` with guaranteed `stop`/`rm -f` cleanup.
 - **Hardened container invocation (`DockerRunner`):** resolves binary via `TRAMMEL_DOCKER_BIN` (Docker or Podman compatible), executes with `--rm --name trammel-<runid>-<seq>`, `--network=<network>`, `--read-only --tmpfs /tmp:rw,nosuid,nodev,exec` (allows temp scripts/compilers in `/tmp` without setuid/device nodes while keeping rootfs read-only), `--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--user <uid>:<gid>`, `-w <workdir>`, `-v <worktree>:<workdir>:rw`, and whitelisted `-e KEY=VAL` variables only. On timeout or `SIGINT`/`SIGTERM`, `trammel` forcefully runs `<bin> kill` and `<bin> rm -f` with an independent 5s context so no orphan container survives.
 - **Host repo & `held_out` confinement:**
   - The host repository is **never** mounted inside isolated runners.
@@ -187,8 +192,9 @@ severity = "advisory"
 
 [[gates.static.commands]]
 id = "extra-lint"
-cmd = ["golangci-lint", "run"]
+cmd = ["golangci-lint", "run", "--out-format=sarif"]
 timeout = "30s"
+output_format = "sarif" # optional: "text" (default) | "sarif" (SARIF v2.1; level=error blocks unless severity="advisory", warning/note are advisory)
 severity = "advisory"
 ```
 
@@ -279,6 +285,66 @@ redact_rule_ids = true       # pseudonymize held_out rule IDs as ho-01, ho-02, .
 - **Wiedmann micro-diff burst detection:** when 4+ of the last 5 distinct `held_out` queries on `(contract_sha256, base_sha, task_id)` target the exact same file set with `|net_loc_i - net_loc_{i-1}| <= 5`, `trammel` marks `probing_suspected: true` in `--audit-log` and forces agent disclosure to `opaque`.
 - **`--disclosure ladder`:** seals `held_out` at `opaque` level and reveals `[gates.metrics]` candidate values/deltas only when strictly improving over `metric_high_water` (or baseline) by at least `max(min_gain, 1e-9)`; otherwise masks them as `null` with `ladder_status: "NO_IMPROVEMENT"`.
 - **Positive canaries (`expect = "PASS"`) & anti-*hunk drift*:** `[[canaries]]` supports `expect = "PASS"` (valid refactorings expected to pass all gates; over-rejections report `[OVER_REJECTED]` with `exit_code = 1`) and rejects drifted canary patches at offset != 0 (`canary.hunk_drift`).
+
+---
+
+## Cryptographic Promotion Receipts (`in-toto Statement v1` + `DSSE Ed25519`)
+
+Trammel signs verified `commit` and `ff-merge` promotions as standard **in-toto Statement v1** attestations wrapped in a **DSSE v1 Ed25519** envelope (`application/vnd.in-toto+json`, predicateType `https://trammel.dev/attestation/verify-promote/v1`) compatible with SLSA v1.2 / `cosign` verification pipelines, using Go stdlib cryptography only:
+
+```sh
+# 1. Generate host-only Ed25519 key pair (0600 private / 0644 public, refused inside any git repo)
+./trammel keygen --out-private /host/keys/trammel.pem --out-public /host/keys/trammel.pub.pem
+
+# 2. Promote and sign an in-toto DSSE receipt (never contains held_out details)
+./trammel promote \
+  --contract /host/trammel.toml \
+  --diff candidate.patch \
+  --db /host/trammel.db \
+  --mode commit \
+  --sign-key /host/keys/trammel.pem \
+  --receipt-out /host/receipts/promo.intoto.json
+
+# 3. Verify signature, PAE, statement schema, contract SHA-256, and commit presence in repo (exit 0/1/2)
+./trammel receipt verify \
+  --receipt /host/receipts/promo.intoto.json \
+  --pub-key /host/keys/trammel.pub.pem \
+  --repo /path/to/repo \
+  --expect-commit <new_sha> \
+  --expect-contract-sha <contract_sha256>
+```
+
+---
+
+## Dedicated-UID Authority Daemon (`trammel authority serve`)
+
+To close the local same-UID bash bypass without requiring containers, run Trammel under a dedicated system user (`trammel`, owning `trammel.toml`, `held_out/`, `trammel.db`, and Ed25519 signing keys with `0700`/`0600`), while coding agents run under an unprivileged user (`aidev`) talking exclusively over a Unix domain socket authenticated by kernel `SO_PEERCRED` (Linux) / `LOCAL_PEERCRED` (Darwin):
+
+```sh
+# As user `trammel` (host authority):
+./trammel authority serve \
+  --socket /run/trammel/authority.sock \
+  --contract /etc/trammel/my-repo/trammel.toml \
+  --db /var/lib/trammel/trammel.db \
+  --audit-log /var/log/trammel/audit.jsonl \
+  --escalations-out /var/log/trammel/escalations.jsonl \
+  --sign-key /etc/trammel/keys/signing.pem \
+  --allowed-uid $(id -u aidev) \
+  --socket-mode 0660 \
+  --allow-promote
+
+# As user `aidev` (zero filesystem access to contract, held_out, DB, or private key):
+./trammel inspect --authority-socket /run/trammel/authority.sock
+./trammel verify --authority-socket /run/trammel/authority.sock --diff cand.patch --task-id T-1
+./trammel dead-ends export --authority-socket /run/trammel/authority.sock --since 24h
+./trammel escalate --authority-socket /run/trammel/authority.sock --reason spec_conflict --evidence-file note.txt
+./trammel promote --authority-socket /run/trammel/authority.sock --diff cand.patch --receipt-out /tmp/promo.intoto.json
+./trammel doctor --authority-socket /run/trammel/authority.sock
+```
+
+- Connections from any UID outside `--allowed-uid` (default: daemon EUID) are closed **before reading a single byte** and logged.
+- `disclosure = "full"` is always rejected fail-closed (`authority.full_disclosure_forbidden`).
+- `promote` is disabled by default (`authority.promote_disabled`) unless `--allow-promote` is explicitly passed.
 - **Typed `dead-ends export` (MCP06/ASI06):** `trammel dead-ends export`, `trammel_dead_ends_export`, and `trammel://dead-ends/latest` emit only strictly typed, bounded fields (`id`, `contract_sha256`, `base_sha`, `diff_sha256`, `failed_gate`, `rule_id`, `error_code`, `files`, `occurrences`, `model`, `harness`, `task_id`, `last_seen_at`) framed as untrusted data — never raw free-text summaries or counterexamples — and support `--base-sha` and `--since` (`24h`, `7d`, RFC3339).
 - **Out-of-verdicts escalations (`trammel escalate`):** allows agents to escalate `spec_conflict`, `insufficient_spec`, or `env_defect` with a bounded evidence excerpt (`<= 64 KiB` + full SHA-256) written atomically to a host JSONL file under `Flock` without touching `trammel.db`.
 - **Host diagnostics & crash recovery (`trammel doctor [--reconcile]`):** runs read-only checks (`host_repo_separation`, `permissions`, `uid_isolation`, Linux `ptrace_scope`, `sandbox_runners`, `db_integrity`, `promote_in_flight`) and, with `--reconcile`, recovers orphaned `IN_FLIGHT` promotions via `promote.Reconcile`.
